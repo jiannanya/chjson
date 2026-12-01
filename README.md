@@ -410,7 +410,7 @@ These caches primarily target workloads that call `chjson::parse()` repeatedly i
 - `CHJSON_PARSE_MT_MIN_AVG_SPAN_BYTES` (default `2 KiB`)
   - If fixed worker slices remain too small after retrying, parsing falls back to the growable serial arena. A real allocation failure still reports `out_of_memory`.
 - `CHJSON_PARSE_MT_SCAN_WORD` (default `1`)
-  - Uses the portable word-at-a-time (SWAR) scan while copying the input in the MT span splitter. Define to `0` for the scalar fallback. `CHJSON_PARSE_MT_SCAN_SIMD` is accepted as a back-compat alias.
+  - Uses the portable word-at-a-time (SWAR) scan of the document buffer in the MT span splitter. Define to `0` for the scalar fallback. `CHJSON_PARSE_MT_SCAN_SIMD` is accepted as a back-compat alias.
 - `CHJSON_DUMP_MT_MIN_ITEMS` (default `1024`)
 - `CHJSON_DUMP_MT_MIN_BYTES` (default `1 MiB`)
   - Both thresholds must be met for automatic parallel serialization. Explicit `dump_mt()` uses its own options.
@@ -466,7 +466,7 @@ The benchmark accepts `count iterations runs workload [string_length]`. Workload
 python benchmark/compare_baseline.py --baseline /path/to/baseline/chjson_bench --candidate /path/to/new/chjson_bench --output benchmark-results.json
 ```
 
-Both comparison executables must contain the same benchmark source and use the same compiler, runtime library, and optimization flags. Set `-DCHJSON_BASELINE_INCLUDE=/path/to/old/include` to build `chjson_baseline_bench` alongside the current benchmark with matching flags. The comparison script records process failures as well as successful measurements. Use `--samples 3` to alternate multiple independent process pairs and take their median, `--extended` for Unicode, escapes and larger MT payloads, `--short-scalars` for zero, signed integers, digit-length boundaries, floats, literals and short strings, and optionally `--affinity-mask` to keep both processes on the same available logical CPUs. Repeat `--case NAME` to select specific workloads.
+Both comparison executables must contain the same benchmark source and use the same compiler, runtime library, and optimization flags. Set `-DCHJSON_BASELINE_INCLUDE=/path/to/old/include` to build `chjson_baseline_bench` alongside the current benchmark with matching flags. The comparison script records process failures as well as successful measurements. Use `--samples 3` to alternate multiple independent process pairs and take their median, `--extended` for Unicode, escapes, mixed records, mixed numeric tokens and larger MT payloads, `--short-scalars` for zero, signed integers, digit-length boundaries, floats, literals and short strings, and optionally `--affinity-mask` to keep both processes on the same available logical CPUs. Repeat `--case NAME` to select specific workloads.
 
 The [performance report](benchmark/PERFORMANCE.md) records the measured changes and reproduction commands. All fast paths use C++17 integer arithmetic and bounded `memcpy` loads, without ISA intrinsics, inline assembly, native CPU flags, or an input-padding requirement. Big-endian scan masks and digit conversion have explicit differential tests, and known arena resources retain in-place growth with RTTI disabled. CI is configured for GCC/Clang on Linux, Clang on macOS, MSVC on Windows, Linux 32-bit builds, and ASan/UBSan; see [the workflow](.github/workflows/ci.yml).
 

@@ -101,8 +101,27 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
       for (std::size_t j = 0; j < str_len / 6; ++j) out += "\xE4\xBD\xA0\xE5\xA5\xBD";
       out += std::string(str_len % 6, 'x') + '"';
     }
+    else if (mode == "mixed_utf8") {
+      out += '"';
+      const std::string_view samples[] = {"\xC3\xA9\xCE\xA9", "\xCE\xBB\xE4\xB8\xAD\xF0\x9F\x98\x80\x61", "\xF0\x9F\x98\x80\xF0\x9F\x8C\x8D", "\xED\x95\x9C\xEA\xB8\x80\xE4\xB8\xAD"};
+      const auto unit = samples[i % 4];
+      for (std::size_t j = 0; j < str_len / unit.size(); ++j) out += unit;
+      out += '"';
+    }
+    else if (mode == "mixed_numbers") {
+      constexpr std::string_view tokens[] = {"0", "-17", "12345678", "98765432109", "-9223372036854775808",
+          "18446744073709551616", "1e23", "1e-99", "1.234567890123456789e98", "-0.000000000000000001"};
+      out += tokens[i % (sizeof(tokens) / sizeof(tokens[0]))];
+    }
+    else if (mode == "mixed_records") {
+      out += "\n  { \"id\" : " + std::to_string(i);
+      out += R"(, "escaped\u0020key" : [null, false, -0.0, 1.20e-9], )";
+      out += R"("longer property name" : {"text" : ")";
+      out += std::string((str_len ? i % str_len : 0), 'x');
+      out += R"(\n\u0041)" "\xE4\xB8\xAD\xF0\x9F\x8C\x8D" R"(", "empty" : {}} })";
+    }
     else if (mode == "empty") out += "{\"a\":[],\"b\":{}}";
-    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, strings, escaped_strings, dense_escapes, utf8_strings, empty, scalar, or scalar:<JSON>");
+    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, strings, escaped_strings, dense_escapes, utf8_strings, mixed_utf8, mixed_records, mixed_numbers, empty, scalar, or scalar:<JSON>");
   }
   out += ']';
   return out;
@@ -299,6 +318,34 @@ int main(int argc, char** argv) {
   print_mbps("dump(reuse)", run_median(runs, [&] { return bench_dump_reuse(payload, iters); }));
   print_mbps("parse(view_reuse)", run_median(runs, [&] { return bench_parse_readonly<false>(payload, iters); }));
   print_mbps("parse(owning_view_reuse)", run_median(runs, [&] { return bench_parse_readonly<true>(payload, iters); }));
+
+  if (mode == "mixed_records" || mode == "mixed_utf8") {
+    print_mbps("parse(value)", run_median(runs, [&] {
+      const auto start = clock_type::now();
+      for (std::size_t i = 0; i < iters; ++i) {
+        const auto parsed = chjson::parse_value(payload);
+        if (parsed.err) throw std::runtime_error("benchmark input did not parse");
+        do_not_optimize(parsed.val.type());
+      }
+      return bench_result{std::chrono::duration<double>(clock_type::now() - start).count(), payload.size() * iters};
+    }));
+    const auto parsed = chjson::parse_value(payload);
+    const auto doc = chjson::parse(payload);
+    auto measure_dump = [&](const auto& root, bool pretty) {
+      std::string out;
+      chjson::dump_to(out, root, pretty);
+      const auto start = clock_type::now();
+      for (std::size_t i = 0; i < iters; ++i) {
+        out.clear();
+        chjson::dump_to(out, root, pretty);
+        do_not_optimize(out.size());
+      }
+      return bench_result{std::chrono::duration<double>(clock_type::now() - start).count(), out.size() * iters};
+    };
+    print_mbps("dump(value_reuse)", run_median(runs, [&] { return measure_dump(parsed.val, false); }));
+    print_mbps("dump(value_pretty)", run_median(runs, [&] { return measure_dump(parsed.val, true); }));
+    print_mbps("dump(dom_pretty)", run_median(runs, [&] { return measure_dump(doc.doc.root(), true); }));
+  }
 
   return 0;
 }

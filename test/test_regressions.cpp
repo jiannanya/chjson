@@ -354,6 +354,15 @@ static void test_escape_dump_spans() {
       check_modes("{" + expected + ":" + expected + "}", true);
     }
   }
+  for (std::size_t n = 0; n <= 17; ++n) {
+    for (unsigned c = 0; c < 32; ++c) {
+      std::string raw(n, static_cast<char>(c));
+      std::string expected = "\"";
+      for (std::size_t j = 0; j < n; ++j) expected += escapes[c];
+      expected += '"';
+      CHJSON_CHECK(dump(sv_value(std::string_view(raw))) == expected);
+    }
+  }
   // Short views with no accessible trailing padding exercise the vector tail.
   for (std::size_t n = 1; n <= 64; ++n) {
     auto data = std::make_unique<char[]>(n);
@@ -510,7 +519,8 @@ static void test_short_number_grammar() {
     }
   }
   for (const char* token : {"-0", "1234567", "12345678", "-12345678", "123456789",
-                            "-0.00", "1.25", "-1.2e+3", "0.1e-99", "1.23456789",
+                            "999999999999999999", "9999999999999999999", "-99999999999999999",
+                            "0.1234567890123456", "1234567890123456e+", "-0.00", "1.25", "-1.2e+3", "0.1e-99", "1.23456789",
                             "1.23456e", "1.2345e+", "01", "-01", "1e+", "1.", "-"}) {
     for (const char* suffix : {"", " ", ",", "garbage", "\n\t"}) compare(std::string(token) + suffix);
   }
@@ -538,6 +548,28 @@ static void test_short_number_grammar() {
 }
 
 static void test_adjacent_readonly_escapes() {
+  for (std::size_t n = 0; n <= 33; ++n) {
+    const std::string prefix = "{\"" + std::string(n, 'k');
+    check_modes(prefix + "\":123456789}", true);
+    check_modes(prefix + "\" \n :0}", true);
+    check_modes(prefix + "\\u0041\":0}", true);
+    check_modes(prefix + "\xff\":0}", false);
+    check_modes(prefix + "\"!", false);
+  }
+  for (std::size_t n : {0u, 1u, 7u, 15u, 16u, 17u}) {
+    const std::string token = "\"" + std::string(n, 'x') + "\"";
+    check_modes("  " + token, true);
+    check_modes(token + "\"\"", false);
+    check_modes(token + "\"\"", true, {1, false});
+    check_modes(token, false, {0, false});
+    auto source = token;
+    auto owned = parse_owning_view(source);
+    auto borrowed = parse_view(source);
+    CHJSON_CHECK(!owned.err && !borrowed.err);
+    CHJSON_CHECK(borrowed.doc.root().as_string_view().data() == source.data() + 1);
+    source.assign(source.size(), 'z');
+    CHJSON_CHECK(owned.doc.root().as_string_view() == std::string(n, 'x'));
+  }
   for (const char* text : {"[]", "{}", "[ ]", "{ }"}) {
     check_modes(text, false, {0, true});
     check_modes(text, true, {1, true});

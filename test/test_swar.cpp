@@ -435,9 +435,9 @@ void test_scanners_agree_with_reference() {
 }
 
 void test_scanners_on_padded_tail_lengths() {
-  // Explicitly exercise every length 0..24 with a single interesting byte at
+  // Explicitly exercise every length 0..72 with a single interesting byte at
   // every position, which covers the word-loop/scalar-tail boundary.
-  for (std::size_t len = 0; len <= 24; ++len) {
+  for (std::size_t len = 0; len <= 72; ++len) {
     for (std::size_t pos = 0; pos < len; ++pos) {
       for (char special : {'"', '\\', '\n', '\x1F', '\x7F', '\x80'}) {
         std::string buf(len, 'z');
@@ -480,6 +480,25 @@ void test_utf8_run_matches_reference() {
       out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
     }
   };
+
+  // Replace each byte in full and partial groups of every supported width. Invalid
+  // sequences must leave the cursor at the start of the first bad scalar.
+  for (auto cp : {0x80u, 0x7FFu, 0x4F60u, 0x800u, 0xD7FFu, 0x10000u, 0x10FFFFu}) {
+    std::string run;
+    for (unsigned j = 0; j < 35; ++j) append_utf8(run, cp);
+    for (std::size_t at = 0; at < run.size(); ++at) {
+      const char saved = run[at];
+      for (unsigned byte = 0; byte < 256; ++byte) {
+        run[at] = static_cast<char>(byte);
+        bool ok;
+        const auto end = ref_consume_utf8_run(run.data(), run.size(), 0, ok);
+        std::size_t got = 0;
+        CHJSON_CHECK(detail::consume_utf8_run(run.data(), run.size(), got) == ok);
+        CHJSON_CHECK(got == end);
+      }
+      run[at] = saved;
+    }
+  }
 
   for (int trial = 0; trial < 20000; ++trial) {
     std::string buf;

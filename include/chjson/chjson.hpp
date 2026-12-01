@@ -514,14 +514,51 @@ inline bool consume_utf8(const char* data, std::size_t size, std::size_t& pos) n
   return true;
 }
 
+template<unsigned Width>
+inline std::size_t skip_utf8_groups(const char* data, std::size_t size, std::size_t pos) noexcept {
+  constexpr unsigned scalars = 16;
+  constexpr unsigned bytes = Width * scalars;
+  while (size - pos >= bytes) {
+    unsigned char invalid = 0;
+    for (unsigned i = 0; i < scalars; ++i) {
+      const auto* p = reinterpret_cast<const unsigned char*>(data + pos + i * Width);
+      if constexpr (Width == 2) {
+        invalid |= static_cast<unsigned char>((p[0] < 0xC2) | (p[0] > 0xDF));
+      } else if constexpr (Width == 3) {
+        // E0 and ED require an additional second-byte restriction.
+        // Leave those groups to the scalar validator.
+        invalid |= static_cast<unsigned char>((p[0] < 0xE1) | (p[0] > 0xEF) | (p[0] == 0xED));
+      } else {
+        invalid |= static_cast<unsigned char>((p[0] < 0xF0) | (p[0] > 0xF4) |
+            ((p[0] == 0xF0) & (p[1] < 0x90)) | ((p[0] == 0xF4) & (p[1] >= 0x90)));
+      }
+      for (unsigned j = 1; j < Width; ++j)
+        invalid |= static_cast<unsigned char>((p[j] & 0xC0) != 0x80);
+    }
+    if (invalid) break;
+    pos += bytes;
+  }
+  return pos;
+}
+
 inline bool consume_utf8_run(const char* data, std::size_t size, std::size_t& pos) noexcept {
+  // Probe homogeneous runs once at entry. Mixed-width text then uses the
+  // scalar validator, which also identifies the exact first invalid scalar.
+  if (pos < size && size - pos >= 32) {
+    const auto lead = static_cast<unsigned char>(data[pos]);
+    if (lead >= 0xC2 && lead <= 0xDF && (static_cast<unsigned char>(data[pos + 2]) & 0xE0) == 0xC0)
+      pos = skip_utf8_groups<2>(data, size, pos);
+    else if ((lead & 0xF0) == 0xE0 && (static_cast<unsigned char>(data[pos + 3]) & 0xF0) == 0xE0)
+      pos = skip_utf8_groups<3>(data, size, pos);
+    else if (lead >= 0xF0 && lead <= 0xF4 && (static_cast<unsigned char>(data[pos + 4]) & 0xF8) == 0xF0)
+      pos = skip_utf8_groups<4>(data, size, pos);
+  }
   while (pos < size) {
     const auto first = static_cast<unsigned char>(data[pos]);
     if (first < 0x80) return true; // ASCII ends the run
     const std::size_t remaining = size - pos;
 
-    // Fast path: three-byte BMP sequence, which dominates non-ASCII JSON text
-    // (CJK, Cyrillic, Greek, ...). Leads E0 and ED carry extra second-byte
+    // Fast path for three-byte BMP text. Leads E0 and ED carry extra second-byte
     // restrictions (overlong / surrogate ranges) and use the general path.
     if (remaining >= 3 && first >= 0xE0 && first <= 0xEF && first != 0xE0 && first != 0xED) {
       const auto b1 = static_cast<unsigned char>(data[pos + 1]);
@@ -567,6 +604,18 @@ inline constexpr auto string_special_bytes = [] {
   return table;
 }();
 
+// A fixed-size reduction lets the compiler check long spans in parallel.
+template<unsigned Bytes, bool Parsing>
+inline bool plain_string_block(const char* data) noexcept {
+  unsigned char special = 0;
+  for (unsigned j = 0; j < Bytes; ++j) {
+    const auto c = static_cast<unsigned char>(data[j]);
+    special |= static_cast<unsigned char>((c == '"') | (c == '\\') |
+                                         (c < 0x20) | (Parsing && c >= 0x80));
+  }
+  return special == 0;
+}
+
 // Find the next quote, escape, control byte or UTF-8 byte. Never read past size,
 // including when the input is a string_view without padding or a terminator.
 // Keep short strings in the caller even when the long-run loop is unrolled.
@@ -591,14 +640,13 @@ std::size_t scan_string_special(const char* data, std::size_t size, std::size_t 
   // a special byte, finish the short run with scalar classification.
   if (size - pos >= 8 && swar_is_string_special_fast(swar_load(data + pos)) == 0ull) {
     pos += 8;
-    // Check each word before proceeding, so a short run never pays to
-    // classify the next word. Pair the iterations to halve loop-bound checks.
     while (size - pos >= 16) {
       const auto first = swar_is_string_special_fast(swar_load(data + pos));
       if (first) return pos + swar_first_byte(first);
       const auto second = swar_is_string_special_fast(swar_load(data + pos + 8));
       if (second) return pos + 8 + swar_first_byte(second);
       pos += 16;
+      while (size - pos >= 32 && plain_string_block<32, true>(data + pos)) pos += 32;
     }
     while (size - pos >= 8) {
       const std::uint64_t m = swar_is_string_special_fast(swar_load(data + pos));
@@ -614,6 +662,47 @@ std::size_t scan_string_special(const char* data, std::size_t size, std::size_t 
     ++pos;
   }
   return pos;
+}
+
+// Compact objects often have a plain key immediately followed by a
+// colon. On a miss the caller retains the opening quote for full validation.
+inline bool short_object_key(const char* data, std::size_t size, std::size_t& pos,
+                             std::string_view& key) noexcept {
+  const auto start = pos + 1;
+  if (size - start < 9) return false;
+  auto word_pos = start;
+  auto mask = swar_is_string_special_fast(swar_load(data + word_pos));
+  if (!mask) {
+    // Common field names can span more than one word. Bound speculative work
+    // when a long or escaped name needs the parser's full validation.
+    do {
+      word_pos += 8;
+      if (size - word_pos < 9 || word_pos - start == 32) return false;
+      mask = swar_is_string_special_fast(swar_load(data + word_pos));
+    } while (!mask);
+  }
+  const auto end = word_pos + swar_first_byte(mask);
+  const auto len = end - start;
+  if (data[end] != '"' || data[end + 1] != ':') return false;
+  key = std::string_view(data + start, len);
+  pos = end + 2;
+  return true;
+}
+
+template<class Parser>
+inline bool parse_full_key(Parser& parser, std::string_view& key, error& e) {
+  if (!parser.parse_string(key, e)) return false;
+  skip_ws(parser.buf, parser.size, parser.i);
+  if (parser.i >= parser.size) {
+    parser.set_error(e, error_code::unexpected_eof);
+    return false;
+  }
+  if (parser.buf[parser.i] != ':') {
+    parser.set_error(e, error_code::expected_colon);
+    return false;
+  }
+  ++parser.i;
+  return true;
 }
 
 inline bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
@@ -1321,9 +1410,30 @@ struct number_scan_result {
   bool fits_int{false};       // integer is valid only when this is true
 };
 
-// Continue only after the short integer path encounters a long run or a
-// fractional/exponent suffix. Keeping this out of the short path leaves its
-// validation and conversion in one small loop.
+inline void scan_float_suffix(const char* buf, std::size_t size, std::size_t p,
+                              number_scan_result& r) noexcept {
+  r.is_int = false;
+  if (p < size && buf[p] == '.') {
+    ++p;
+    if (p >= size || !is_digit(buf[p])) return;
+    p = scan_digits(buf, size, p);
+  }
+  if (p < size && (buf[p] == 'e' || buf[p] == 'E')) {
+    ++p;
+    if (p >= size) return;
+    if (buf[p] == '+' || buf[p] == '-') {
+      ++p;
+      if (p >= size) return;
+    }
+    if (!is_digit(buf[p])) return;
+    p = scan_digits(buf, size, p);
+  }
+  r.end = p;
+  r.ok = true;
+}
+
+// Finish an integer longer than the short prefix, including its optional
+// fraction and exponent. Accumulate only while it could still fit int64_t.
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -1346,28 +1456,15 @@ inline void scan_number_tail(const char* buf, std::size_t size, std::size_t p,
     ++p;
   }
   r.digits_end = p;
-  if (p < size && buf[p] == '.') {
-    r.is_int = false;
-    ++p;
-    if (p >= size || !is_digit(buf[p])) return;
-    p = scan_digits(buf, size, p);
-  }
-  if (p < size && (buf[p] == 'e' || buf[p] == 'E')) {
-    r.is_int = false;
-    ++p;
-    if (p >= size) return;
-    if (buf[p] == '+' || buf[p] == '-') {
-      ++p;
-      if (p >= size) return;
-    }
-    if (!is_digit(buf[p])) return;
-    p = scan_digits(buf, size, p);
+  if (p < size && (buf[p] == '.' || buf[p] == 'e' || buf[p] == 'E')) {
+    scan_float_suffix(buf, size, p, r);
+    return;
   }
   r.end = p;
   r.ok = true;
   const auto max = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
   const auto limit = max + static_cast<std::uint64_t>(r.neg);
-  r.fits_int = r.is_int && r.digits_end - r.digits_begin <= 19 && acc <= limit;
+  r.fits_int = r.digits_end - r.digits_begin <= 19 && acc <= limit;
   if (r.fits_int) {
     r.integer = r.neg ? (acc == limit ? (std::numeric_limits<std::int64_t>::min)()
                                      : -static_cast<std::int64_t>(acc))
@@ -1390,13 +1487,19 @@ inline number_scan_result scan_number_token(const char* buf, std::size_t size, s
   if (r.integer == 0) {
     if (p < size && is_digit(buf[p])) return r;
   } else {
-    if (size - p >= 8 && swar_is_non_digit_fast(swar_load(buf + p)) == 0) {
-      scan_number_tail(buf, size, p, r);
-      return r;
+    if (size - p >= 7) {
+      // The bound is known once for the whole prefix. Short numbers stop
+      // on the first delimiter without a separate eight-byte digit probe.
+      for (unsigned n = 0; n < 7; ++n) {
+        const unsigned digit = static_cast<unsigned>(buf[p] - '0');
+        if (digit > 9) break;
+        r.integer = r.integer * 10 + digit;
+        ++p;
+      }
+    } else {
+      while (p < size && is_digit(buf[p]))
+        r.integer = r.integer * 10 + static_cast<unsigned>(buf[p++] - '0');
     }
-    const std::size_t short_end = r.digits_begin + (std::min)(size - r.digits_begin, std::size_t{7});
-    while (p < short_end && is_digit(buf[p]))
-      r.integer = r.integer * 10u + static_cast<unsigned>(buf[p++] - '0');
     if (p < size && is_digit(buf[p])) {
       scan_number_tail(buf, size, p, r);
       return r;
@@ -1404,7 +1507,7 @@ inline number_scan_result scan_number_token(const char* buf, std::size_t size, s
   }
   r.digits_end = p;
   if (p < size && (buf[p] == '.' || buf[p] == 'e' || buf[p] == 'E')) {
-    scan_number_tail(buf, size, p, r);
+    scan_float_suffix(buf, size, p, r);
     return r;
   }
   r.end = p;
@@ -1473,9 +1576,10 @@ inline bool parse_number_general(const char* buf, std::size_t size, std::size_t&
   return true;
 }
 
-// At most eight remaining bytes: scalar scanning is cheaper than setting up
-// word classification. Validate and accumulate integers in one pass; float
-// suffixes are validated here too, so lazy read-only parsing never rescans them.
+// Up to 18 decimal digits always fit in int64_t, so short input tails
+// can skip the general scanner. Validate the suffix here too so a lazy
+// read-only parse never needs to scan the token again.
+inline constexpr std::size_t max_short_number_bytes = 18;
 enum class short_number_kind { invalid, integer, floating };
 
 #if defined(_MSC_VER)
@@ -1486,9 +1590,9 @@ __attribute__((always_inline)) inline
 inline
 #endif
 short_number_kind parse_short_number(const char* buf, std::size_t size, std::size_t& i,
-                                            std::int64_t& out) noexcept {
+                                     std::int64_t& out) noexcept {
   std::size_t p = i;
-  if (p >= size || size - p > 8) return short_number_kind::invalid;
+  if (p >= size || size - p > max_short_number_bytes) return short_number_kind::invalid;
   const bool neg = buf[p] == '-';
   p += static_cast<std::size_t>(neg);
   if (p == size || !is_digit(buf[p])) return short_number_kind::invalid;
@@ -1530,7 +1634,7 @@ __attribute__((noinline))
 inline bool parse_number_impl(const char* buf, std::size_t size, std::size_t& i,
                               number_value& out) {
   constexpr bool parse_fp = ParseFp;
-  if (size - i > 8) return parse_number_general(buf, size, i, out, parse_fp);
+  if (size - i > max_short_number_bytes) return parse_number_general(buf, size, i, out, parse_fp);
   const std::size_t start = i;
   const auto kind = parse_short_number(buf, size, i, out.i);
   if (kind == short_number_kind::invalid) return false;
@@ -1550,7 +1654,7 @@ __attribute__((noinline))
 inline bool parse_number_impl(const char* buf, std::size_t size, std::size_t& i,
                               owned_number_value& out) {
   constexpr bool parse_fp = ParseFp;
-  if (size - i > 8) return parse_number_general(buf, size, i, out, parse_fp);
+  if (size - i > max_short_number_bytes) return parse_number_general(buf, size, i, out, parse_fp);
   const std::size_t start = i;
   const auto kind = parse_short_number(buf, size, i, out.i);
   if (kind == short_number_kind::invalid) return false;
@@ -1974,14 +2078,14 @@ struct parser {
     detail::skip_ws(s, i);
 
     value::object o;
-    // Most objects are small; reserving 4 avoids a couple of reallocations
-    // without over-allocating like a larger fixed reserve.
-    (void)depth;
-    o.reserve(4);
     if (i < s.size() && s[i] == '}') {
       ++i;
       return value(std::move(o));
     }
+    // Most objects are small; reserving 4 avoids a couple of reallocations
+    // without over-allocating like a larger fixed reserve.
+    (void)depth;
+    o.reserve(4);
 
     while (true) {
       detail::skip_ws(s, i);
@@ -2081,6 +2185,7 @@ inline std::size_t find_first_escape(std::string_view s) noexcept {
   }
 
   std::size_t i = 0;
+  while (n - i >= 64 && plain_string_block<64, false>(p + i)) i += 64;
   while (i + 8 <= n) {
     const std::uint64_t m = swar_needs_escape_mask(swar_load(p + i));
     if (m != 0ull) return i + swar_first_byte(m);
@@ -2094,40 +2199,43 @@ inline std::size_t find_first_escape(std::string_view s) noexcept {
   return n;
 }
 
+inline constexpr auto encoded_escape = [] {
+  std::array<char, 256> table{};
+  table['"'] = '"'; table['\\'] = '\\';
+  table['\b'] = 'b'; table['\f'] = 'f'; table['\n'] = 'n';
+  table['\r'] = 'r'; table['\t'] = 't';
+  return table;
+}();
+
+inline std::size_t write_escape(char* dst, unsigned char byte, char esc) noexcept {
+  if (esc) {
+    dst[0] = '\\';
+    dst[1] = esc;
+    return 2;
+  }
+  static constexpr char hex[] = "0123456789ABCDEF";
+  std::memcpy(dst, "\\u00", 4);
+  dst[4] = hex[byte >> 4];
+  dst[5] = hex[byte & 0xF];
+  return 6;
+}
+
 // Batch adjacent escapes into a bounded local buffer. Sparse strings still copy
 // their ordinary spans directly, while dense strings avoid one append per byte.
 inline void dump_escaped_tail(std::string& out, std::string_view s) {
-  static constexpr char hex[] = "0123456789ABCDEF";
   const char* data = s.data();
   const std::size_t n = s.size();
   char escaped[256];
   std::size_t used = 0;
   for (std::size_t i = 0; i < n;) {
     const unsigned char uc = static_cast<unsigned char>(data[i]);
-    const char c = data[i];
-    char esc = 0;
-    switch (c) {
-      case '"': esc = '"'; break;
-      case '\\': esc = '\\'; break;
-      case '\b': esc = 'b'; break;
-      case '\f': esc = 'f'; break;
-      case '\n': esc = 'n'; break;
-      case '\r': esc = 'r'; break;
-      case '\t': esc = 't'; break;
-      default: break;
-    }
+    const char esc = encoded_escape[uc];
     if (used > sizeof(escaped) - 6) {
       out.append(escaped, used);
       used = 0;
     }
-    if (esc) {
-      escaped[used++] = '\\';
-      escaped[used++] = esc;
-    } else if (uc <= 0x1F) {
-      std::memcpy(escaped + used, "\\u00", 4);
-      escaped[used + 4] = hex[uc >> 4];
-      escaped[used + 5] = hex[uc & 0xF];
-      used += 6;
+    if (esc || uc < 0x20) {
+      used += write_escape(escaped + used, uc, esc);
     } else {
       out.append(escaped, used);
       used = 0;
@@ -2143,12 +2251,28 @@ inline void dump_escaped_tail(std::string& out, std::string_view s) {
 }
 
 inline void dump_escaped(std::string& out, std::string_view s) {
-  static constexpr char hex[] = "0123456789ABCDEF";
-
   const char* data = s.data();
   const std::size_t n = s.size();
-  const std::size_t first = find_first_escape(s);
+  // Quote short keys and values in one append, including any escapes.
+  if (n <= 16) {
+    char quoted[2 + 16 * 6]; // A control byte can expand to six characters.
+    std::size_t used = 1;
+    quoted[0] = '"';
+    for (char c : s) {
+      const auto uc = static_cast<unsigned char>(c);
+      const auto esc = encoded_escape[uc];
+      if (esc || uc < 0x20) {
+        used += write_escape(quoted + used, uc, esc);
+      } else {
+        quoted[used++] = c;
+      }
+    }
+    quoted[used++] = '"';
+    out.append(quoted, used);
+    return;
+  }
 
+  const std::size_t first = find_first_escape(s);
   out.push_back('"');
   if (first == n) {
     out.append(data, n);
@@ -2157,63 +2281,50 @@ inline void dump_escaped(std::string& out, std::string_view s) {
   }
 
   if (first > 0) out.append(data, first);
-  if (first + 1 < n) {
-    const auto next = static_cast<unsigned char>(data[first + 1]);
-    if (next == '"' || next == '\\' || next <= 0x1F) {
-      dump_escaped_tail(out, s.substr(first));
-      return;
-    }
-  }
-
-  std::size_t chunk_begin = first;
-  for (std::size_t i = first; i < n;) {
-    const unsigned char uc = static_cast<unsigned char>(data[i]);
-    const char c = data[i];
-
-    const char* esc = nullptr;
-    std::size_t esc_len = 0;
-
-    switch (c) {
-      case '"': esc = "\\\""; esc_len = 2; break;
-      case '\\': esc = "\\\\"; esc_len = 2; break;
-      case '\b': esc = "\\b"; esc_len = 2; break;
-      case '\f': esc = "\\f"; esc_len = 2; break;
-      case '\n': esc = "\\n"; esc_len = 2; break;
-      case '\r': esc = "\\r"; esc_len = 2; break;
-      case '\t': esc = "\\t"; esc_len = 2; break;
-      default: break;
-    }
-
-    if (esc != nullptr) {
-      if (i > chunk_begin) out.append(data + chunk_begin, i - chunk_begin);
-      out.append(esc, esc_len);
-      chunk_begin = i + 1;
-    } else if (uc <= 0x1F) {
-      if (i > chunk_begin) out.append(data + chunk_begin, i - chunk_begin);
-      out.append("\\u00", 4);
-      out.push_back(hex[(uc >> 4) & 0xF]);
-      out.push_back(hex[uc & 0xF]);
-      chunk_begin = i + 1;
-    } else {
-      // Scan ordinary spans in bulk, but handle adjacent escapes directly:
-      // a vector load for every escaped byte is slower on dense escape runs.
-      i += find_first_escape(std::string_view(data + i, n - i));
-      continue;
-    }
-    ++i;
-  }
-
-  if (n > chunk_begin) out.append(data + chunk_begin, n - chunk_begin);
-  out.push_back('"');
+  dump_escaped_tail(out, s.substr(first));
 }
 
-inline void dump_int64(std::string& out, std::int64_t v) {
-  char buf[32];
-  auto r = std::to_chars(buf, buf + sizeof(buf), v);
-  if (r.ec != std::errc{}) {
-    throw std::runtime_error("chjson: failed to format integer");
+inline constexpr auto digit_pairs = [] {
+  std::array<char, 200> pairs{};
+  for (unsigned i = 0; i < 100; ++i) {
+    pairs[2 * i] = static_cast<char>('0' + i / 10);
+    pairs[2 * i + 1] = static_cast<char>('0' + i % 10);
   }
-  out.append(buf, static_cast<std::size_t>(r.ptr - buf));
+  return pairs;
+}();
+
+inline void dump_int64(std::string& out, std::int64_t v) {
+  if (static_cast<std::uint64_t>(v) < 10) {
+    out.push_back(static_cast<char>('0' + v));
+    return;
+  }
+  // Fill from the end, avoiding a separate pass to determine decimal length.
+  char buf[20]; // sign plus up to 19 digits (including INT64_MIN)
+  char* end = buf + sizeof(buf);
+  char* p = end;
+  std::uint64_t n = static_cast<std::uint64_t>(v);
+  if (v < 0) n = 0 - n;
+  while (n >= 10000) {
+    const auto chunk = static_cast<unsigned>(n % 10000);
+    n /= 10000;
+    p -= 4;
+    std::memcpy(p, digit_pairs.data() + 2 * (chunk / 100), 2);
+    std::memcpy(p + 2, digit_pairs.data() + 2 * (chunk % 100), 2);
+  }
+  unsigned head = static_cast<unsigned>(n);
+  if (head >= 100) {
+    p -= 2;
+    std::memcpy(p, digit_pairs.data() + 2 * (head % 100), 2);
+    head /= 100;
+  }
+  if (head < 10) {
+    *--p = static_cast<char>('0' + head);
+  } else {
+    p -= 2;
+    std::memcpy(p, digit_pairs.data() + 2 * head, 2);
+  }
+  if (v < 0) *--p = '-';
+  out.append(p, static_cast<std::size_t>(end - p));
 }
 
 inline std::size_t estimate_dump_reserve(const value& v, bool pretty);
@@ -2290,7 +2401,7 @@ inline void dump_double(std::string& out, double d) {
 }
 
 inline void dump_indent(std::string& out, int indent) {
-  for (int i = 0; i < indent; ++i) out.push_back(' ');
+  if (indent > 0) out.append(static_cast<std::size_t>(indent), ' ');
 }
 
 inline thread_local bool in_pool_worker = false;
@@ -2391,8 +2502,8 @@ namespace detail {
 
 inline void dump_compact_iter(std::string& out, const value& root) {
   struct frame {
-    const value* v{nullptr};
-    std::size_t idx{0};
+    const value* v;
+    std::size_t idx;
   };
   // Non-recursive traversal. Keep the on-stack buffer <4KB to avoid __chkstk
   // probing overhead on Windows. Grow to heap only for very deep nesting.
@@ -2550,8 +2661,8 @@ inline void dump_to_compact(std::string& out, const value& v) {
 inline void dump_to(std::string& out, const value& v, bool pretty = false, int indent = 0) {
   if (!pretty) {
     struct frame {
-      const value* v{nullptr};
-      std::size_t idx{0};
+      const value* v;
+      std::size_t idx;
     };
     // Keep the on-stack buffer <4KB to avoid __chkstk probing overhead on Windows.
     // Grow to heap only for very deep nesting.
@@ -2808,7 +2919,7 @@ namespace detail {
 
 template <class Fn>
 inline void parallel_for_chunks(std::size_t n, unsigned threads, Fn&& fn) {
-  if (n == 0 || threads <= 1 || in_pool_worker) {
+  if (n <= 1 || threads <= 1 || in_pool_worker) {
     fn(0, n);
     return;
   }
@@ -3373,6 +3484,20 @@ struct flat_array_info {
 inline flat_array_info inspect_flat_array(const char* data, std::size_t size, std::size_t pos) noexcept {
   flat_array_info info{1, false};
   while (pos < size) {
+    while (size - pos >= 32) {
+      unsigned char stop = 0, fp = 0, commas = 0;
+      for (unsigned j = 0; j < 32; ++j) {
+        const auto c = static_cast<unsigned char>(data[pos + j]);
+        const auto folded = c | 0x20;
+        stop |= static_cast<unsigned char>((c == '"') | (folded == '{') | (folded == '}'));
+        fp |= static_cast<unsigned char>((c == '.') | (folded == 'e'));
+        commas += static_cast<unsigned char>(c == ',');
+      }
+      if (stop) break;
+      info.items += commas;
+      info.has_fp |= fp != 0;
+      pos += 32;
+    }
     // Portable SWAR fast path: skip word-aligned blocks that contain no
     // structural byte, counting separators (and spotting floats) on the way.
     while (size - pos >= 8) {
@@ -4083,7 +4208,7 @@ public:
   void assign_buffer(std::string_view json) {
     if (json.empty()) buffer_.clear();
     else buffer_.assign(json.data(), json.size());
-    reserve_buffer(buffer_.size());
+    if (!buffer_.empty() && buffer_.capacity() < sizeof(std::string)) reserve_buffer(buffer_.size());
     clear();
   }
 
@@ -4169,8 +4294,212 @@ struct document_parse_result {
 };
 
 namespace detail {
+template<class Parser>
+inline error finish_root(Parser& parser) {
+  error err;
+  skip_ws(parser.buf, parser.size, parser.i);
+  if (parser.opt.require_eof && parser.i != parser.size)
+    parser.set_error(err, error_code::trailing_characters);
+  return err;
+}
+
+// A complete short numeric or literal root needs no container dispatch.
+// Each parser supplies its storage policy for validated text. Only the
+// no-string parser eagerly converts floating-point roots.
+template<bool HasStrings, class Parser, class KeepSpan>
+inline error parse_root(Parser& parser, sv_value& root, KeepSpan keep_span) {
+  error err;
+  const auto s = parser.s;
+  if (!s.empty() && s.size() <= max_short_number_bytes && parser.opt.max_depth != 0) {
+    switch (s.front()) {
+      case 'n':
+        if (s != "null") break;
+        root = sv_value(nullptr);
+        parser.i = s.size();
+        return err;
+      case 't':
+      case 'f': {
+        const bool value = s.front() == 't';
+        if (value ? s != "true" : s != "false") break;
+        root = sv_value(value);
+        parser.i = s.size();
+        return err;
+      }
+      case '"':
+        if constexpr (HasStrings) {
+          // A plain quoted root can be retained directly. Escapes, UTF-8 and
+          // trailing input use this parser's normal validation and decoding.
+          if (s.size() >= 2 && s.back() == '"') {
+            std::size_t end = 1;
+            while (end < s.size() - 1 && !string_special_bytes[static_cast<unsigned char>(s[end])]) ++end;
+            if (end == s.size() - 1) {
+              root = sv_value(keep_span(s.substr(1, end - 1)));
+              parser.i = s.size();
+              return err;
+            }
+          }
+          std::string_view text;
+          if (!parser.parse_string(text, err)) {
+            root = sv_value(nullptr);
+            return err;
+          }
+          root = sv_value(text);
+          return parser.i == s.size() ? err : finish_root(parser);
+        }
+        break;
+      default:
+        if (s.front() == '-' || is_digit(s.front())) {
+          std::size_t end = 0;
+          std::int64_t integer = 0;
+          const auto kind = parse_short_number(s.data(), s.size(), end, integer);
+          if (end != s.size() || kind == short_number_kind::invalid) break;
+          if (kind == short_number_kind::integer) root = sv_value::integer(integer);
+          else if constexpr (HasStrings) root = sv_value::number_token(keep_span(s));
+          else root = sv_value::number_token_with_double(keep_span(s), parse_double(s));
+          parser.i = end;
+          return err;
+        }
+        break;
+    }
+  }
+
+  skip_ws(parser.buf, parser.size, parser.i);
+  root = parser.parse_value(0, err);
+  return err ? err : finish_root(parser);
+}
+
 inline bool parse_u4_insitu(const char* buf, std::size_t size, std::size_t& i, std::uint32_t& out_cp);
 inline void write_utf8_insitu(char* out, std::size_t& w, std::uint32_t cp);
+inline constexpr auto decoded_escape = [] {
+  std::array<char, 256> table{};
+  table['"'] = '"'; table['\\'] = '\\'; table['/'] = '/';
+  table['b'] = '\b'; table['f'] = '\f'; table['n'] = '\n'; table['r'] = '\r'; table['t'] = '\t';
+  return table;
+}();
+
+template<class Parser>
+inline bool decode_readonly_string(Parser& parser, std::pmr::memory_resource* mr,
+                                   std::string_view& out, error& e,
+                                   std::size_t quote_pos, std::size_t start) {
+  // Size the output before allocating, then decode into stable arena storage.
+  const char* buf = parser.buf;
+  const std::size_t size = parser.size;
+  const std::size_t first_escape = parser.i;
+  std::size_t saved = 0;
+  std::size_t end_quote = std::numeric_limits<std::size_t>::max();
+  {
+    std::size_t scan = first_escape;
+    while (scan < size) {
+      scan = detail::scan_string_special(buf, size, scan);
+      if (scan == size) break;
+      const unsigned char uc = static_cast<unsigned char>(buf[scan]);
+      if (uc >= 0x80) {
+        if (!detail::consume_utf8_run(buf, size, scan)) {
+          parser.set_error(e, error_code::invalid_string, scan);
+          return false;
+        }
+        continue;
+      }
+      const char c = buf[scan++];
+      if (c == '"') {
+        end_quote = scan - 1;
+        break;
+      }
+      if (c == '\\') {
+        // Consume adjacent escapes together. Their backslashes already delimit
+        // the runs, so there is no plain-text or UTF-8 span to scan between them.
+        do {
+          if (scan >= size) {
+            parser.set_error(e, error_code::unexpected_eof, quote_pos);
+            return false;
+          }
+          const char esc = buf[scan++];
+          ++saved; // Each escape decodes to at least one byte less than its source.
+          if (esc == 'u') {
+            saved += 2;
+            if (size - scan < 4) {
+              parser.set_error(e, error_code::unexpected_eof, quote_pos);
+              return false;
+            }
+            scan += 4;
+          }
+          if (scan == size || buf[scan] != '\\') break;
+          ++scan;
+        } while (true);
+        continue;
+      }
+      if (uc <= 0x1F) {
+        parser.set_error(e, error_code::invalid_string, scan - 1);
+        return false;
+      }
+    }
+  }
+
+  if (end_quote == std::numeric_limits<std::size_t>::max()) {
+    parser.set_error(e, error_code::unexpected_eof, quote_pos);
+    return false;
+  }
+
+  const std::size_t raw_len = end_quote - start;
+  char* dst = static_cast<char*>(mr->allocate(raw_len - saved, alignof(char)));
+  std::size_t wpos = first_escape - start;
+  if (wpos) std::memcpy(dst, buf + start, wpos);
+  std::size_t rpos = first_escape;
+  while (rpos < end_quote) {
+    if (buf[rpos] != '\\') {
+      const auto* next = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
+      const auto stop = next ? static_cast<std::size_t>(next - buf) : end_quote;
+      std::memcpy(dst + wpos, buf + rpos, stop - rpos);
+      wpos += stop - rpos;
+      rpos = stop;
+      if (rpos == end_quote) break;
+    }
+    // The sizing pass established that this escape has its payload byte.
+    const char esc = buf[rpos + 1];
+    rpos += 2;
+    const char simple = decoded_escape[static_cast<unsigned char>(esc)];
+    if (simple) {
+      dst[wpos++] = simple;
+    } else if (esc == 'u') {
+      std::uint32_t cp = 0;
+      if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
+        parser.set_error(e, error_code::invalid_unicode_escape, rpos);
+        return false;
+      }
+      if (cp >= 0xD800u && cp <= 0xDBFFu) {
+        if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
+          parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+          return false;
+        }
+        rpos += 2;
+        std::uint32_t low = 0;
+        if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
+          parser.set_error(e, error_code::invalid_unicode_escape, rpos);
+          return false;
+        }
+        if (low < 0xDC00u || low > 0xDFFFu) {
+          parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+          return false;
+        }
+        const std::uint32_t hi = cp - 0xD800u;
+        const std::uint32_t lo = low - 0xDC00u;
+        cp = 0x10000u + ((hi << 10) | lo);
+      } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+        parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+        return false;
+      }
+      detail::write_utf8_insitu(dst, wpos, cp);
+    } else {
+      parser.set_error(e, error_code::invalid_escape, rpos - 1);
+      return false;
+    }
+  }
+
+  out = std::string_view(dst, wpos);
+  parser.i = end_quote + 1;
+  return true;
+}
+
 } // namespace detail
 
 // -----------------------------
@@ -4234,17 +4563,9 @@ struct view_parser {
     size = json.size();
     i = 0;
 
-    error err;
-    detail::skip_ws(buf, size, i);
-    doc->root_ = parse_value(0, err);
-    if (err) return err;
-
-    detail::skip_ws(buf, size, i);
-    if (opt.require_eof && i != size) {
-      set_error(err, error_code::trailing_characters);
-      return err;
-    }
-    return err;
+    return detail::parse_root<true>(*this, d.root_, [](std::string_view token) {
+      return token;
+    });
   }
 
   view_document_parse_result run(std::string_view json) {
@@ -4379,138 +4700,7 @@ struct view_parser {
 
   bool parse_escaped_string(std::string_view& out, error& e,
                               std::size_t quote_pos, std::size_t start) {
-    // Escaped: two-pass.
-    const std::size_t first_escape = i;
-    std::size_t end_quote = std::numeric_limits<std::size_t>::max();
-    {
-      std::size_t scan = first_escape;
-      while (scan < size) {
-        scan = detail::scan_string_special(buf, size, scan);
-        if (scan == size) break;
-        const unsigned char uc = static_cast<unsigned char>(buf[scan]);
-        if (uc >= 0x80) {
-          if (!detail::consume_utf8_run(buf, size, scan)) {
-            set_error(e, error_code::invalid_string, scan);
-            return false;
-          }
-          continue;
-        }
-        const char c = buf[scan++];
-        if (c == '"') {
-          end_quote = scan - 1;
-          break;
-        }
-        if (c == '\\') {
-          // Consume adjacent escapes together. Their backslashes already delimit
-          // the runs, so there is no plain-text or UTF-8 span to scan between them.
-          do {
-            if (scan >= size) {
-              set_error(e, error_code::unexpected_eof, quote_pos);
-              return false;
-            }
-            const char esc = buf[scan++];
-            if (esc == 'u') {
-              if (size - scan < 4) {
-                set_error(e, error_code::unexpected_eof, quote_pos);
-                return false;
-              }
-              scan += 4;
-            }
-            if (scan == size || buf[scan] != '\\') break;
-            ++scan;
-          } while (true);
-          continue;
-        }
-        if (uc <= 0x1F) {
-          set_error(e, error_code::invalid_string, scan - 1);
-          return false;
-        }
-      }
-    }
-
-    if (end_quote == std::numeric_limits<std::size_t>::max()) {
-      set_error(e, error_code::unexpected_eof, quote_pos);
-      return false;
-    }
-
-    const std::size_t raw_len = end_quote - start;
-    auto* mr = doc->resource();
-    char* dst = (raw_len != 0) ? static_cast<char*>(mr->allocate(raw_len, alignof(char))) : nullptr;
-    std::size_t rpos = start;
-    std::size_t wpos = 0;
-    while (rpos < end_quote) {
-      if (buf[rpos] != '\\') {
-        const auto* escape = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
-        const std::size_t stop = escape ? static_cast<std::size_t>(escape - buf) : end_quote;
-        std::memcpy(dst + wpos, buf + rpos, stop - rpos);
-        wpos += stop - rpos;
-        rpos = stop;
-        if (rpos == end_quote) break;
-      }
-      const unsigned char uc = static_cast<unsigned char>(buf[rpos]);
-      const char c = buf[rpos++];
-      if (c == '\\') {
-        if (rpos >= end_quote) {
-          set_error(e, error_code::unexpected_eof, quote_pos);
-          return false;
-        }
-        const char esc = buf[rpos++];
-        switch (esc) {
-          case '"': dst[wpos++] = '"'; break;
-          case '\\': dst[wpos++] = '\\'; break;
-          case '/': dst[wpos++] = '/'; break;
-          case 'b': dst[wpos++] = '\b'; break;
-          case 'f': dst[wpos++] = '\f'; break;
-          case 'n': dst[wpos++] = '\n'; break;
-          case 'r': dst[wpos++] = '\r'; break;
-          case 't': dst[wpos++] = '\t'; break;
-          case 'u': {
-            std::uint32_t cp = 0;
-            if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
-              set_error(e, error_code::invalid_unicode_escape, rpos);
-              return false;
-            }
-            if (cp >= 0xD800u && cp <= 0xDBFFu) {
-              if (rpos + 2 > size || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
-                set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                return false;
-              }
-              rpos += 2;
-              std::uint32_t low = 0;
-              if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
-                set_error(e, error_code::invalid_unicode_escape, rpos);
-                return false;
-              }
-              if (low < 0xDC00u || low > 0xDFFFu) {
-                set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                return false;
-              }
-              const std::uint32_t hi = cp - 0xD800u;
-              const std::uint32_t lo = low - 0xDC00u;
-              cp = 0x10000u + ((hi << 10) | lo);
-            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-              set_error(e, error_code::invalid_utf16_surrogate, rpos);
-              return false;
-            }
-            detail::write_utf8_insitu(dst, wpos, cp);
-            break;
-          }
-          default:
-            set_error(e, error_code::invalid_escape, rpos - 1);
-            return false;
-        }
-        continue;
-      }
-      if (uc <= 0x1F) {
-        set_error(e, error_code::invalid_string, rpos - 1);
-        return false;
-      }
-      dst[wpos++] = c;
-    }
-
-    out = std::string_view(dst, wpos);
-    i = end_quote + 1;
-    return true;
+    return detail::decode_readonly_string(*this, doc->resource(), out, e, quote_pos, start);
   }
 
   sv_value parse_array(std::size_t depth, error& e) {
@@ -4697,27 +4887,8 @@ struct view_parser {
       }
 
       std::string_view key;
-      if (!parse_string(key, e)) return nullptr;
-
-      // Common case: no whitespace before ':'
-      if (i >= size) {
-        set_error(e, error_code::unexpected_eof);
+      if (!detail::short_object_key(buf, size, i, key) && !detail::parse_full_key(*this, key, e))
         return nullptr;
-      }
-      if (buf[i] != ':') {
-        if (static_cast<unsigned char>(buf[i]) <= static_cast<unsigned char>(' ')) {
-          detail::skip_ws(buf, size, i);
-          if (i >= size) {
-            set_error(e, error_code::unexpected_eof);
-            return nullptr;
-          }
-        }
-        if (buf[i] != ':') {
-          set_error(e, error_code::expected_colon);
-          return nullptr;
-        }
-      }
-      ++i;
 
       detail::skip_ws(buf, size, i);
       // String-valued members need no recursive type dispatch. Keep the depth
@@ -4792,17 +4963,9 @@ struct owning_view_parser {
     size = json.size();
     i = 0;
 
-    error err;
-    detail::skip_ws(buf, size, i);
-    doc->root() = parse_value(0, err);
-    if (err) return err;
-
-    detail::skip_ws(buf, size, i);
-    if (opt.require_eof && i != size) {
-      set_error(err, error_code::trailing_characters);
-      return err;
-    }
-    return err;
+    return detail::parse_root<true>(*this, d.root(), [this](std::string_view token) {
+      return copy_span(token.data(), token.size());
+    });
   }
 
   document_parse_result run(std::string_view json) {
@@ -4852,8 +5015,18 @@ struct owning_view_parser {
         if (!parse_string(out, e)) return nullptr;
         return sv_value(out);
       }
-      case '[': return parse_array(depth + 1, e);
-      case '{': return parse_object(depth + 1, e);
+      case '[':
+        if (size - i >= 2 && buf[i + 1] == ']') {
+          i += 2;
+          return sv_value::make_array(doc->resource());
+        }
+        return parse_array(depth + 1, e);
+      case '{':
+        if (size - i >= 2 && buf[i + 1] == '}') {
+          i += 2;
+          return sv_value::make_object(doc->resource());
+        }
+        return parse_object(depth + 1, e);
       default: {
         if (c == '-' || (c >= '0' && c <= '9')) {
           detail::number_value num;
@@ -4931,138 +5104,7 @@ struct owning_view_parser {
 
   bool parse_escaped_string(std::string_view& out, error& e,
                               std::size_t quote_pos, std::size_t start) {
-    // Escaped: two-pass decode into the arena.
-    const std::size_t first_escape = i;
-    std::size_t end_quote = std::numeric_limits<std::size_t>::max();
-    {
-      std::size_t scan = first_escape;
-      while (scan < size) {
-        scan = detail::scan_string_special(buf, size, scan);
-        if (scan == size) break;
-        const unsigned char uc = static_cast<unsigned char>(buf[scan]);
-        if (uc >= 0x80) {
-          if (!detail::consume_utf8_run(buf, size, scan)) {
-            set_error(e, error_code::invalid_string, scan);
-            return false;
-          }
-          continue;
-        }
-        const char c = buf[scan++];
-        if (c == '"') {
-          end_quote = scan - 1;
-          break;
-        }
-        if (c == '\\') {
-          // Consume adjacent escapes together. Their backslashes already delimit
-          // the runs, so there is no plain-text or UTF-8 span to scan between them.
-          do {
-            if (scan >= size) {
-              set_error(e, error_code::unexpected_eof, quote_pos);
-              return false;
-            }
-            const char esc = buf[scan++];
-            if (esc == 'u') {
-              if (size - scan < 4) {
-                set_error(e, error_code::unexpected_eof, quote_pos);
-                return false;
-              }
-              scan += 4;
-            }
-            if (scan == size || buf[scan] != '\\') break;
-            ++scan;
-          } while (true);
-          continue;
-        }
-        if (uc <= 0x1F) {
-          set_error(e, error_code::invalid_string, scan - 1);
-          return false;
-        }
-      }
-    }
-
-    if (end_quote == std::numeric_limits<std::size_t>::max()) {
-      set_error(e, error_code::unexpected_eof, quote_pos);
-      return false;
-    }
-
-    const std::size_t raw_len = end_quote - start;
-    auto* mr = doc->resource();
-    char* dst = (raw_len != 0) ? static_cast<char*>(mr->allocate(raw_len, alignof(char))) : nullptr;
-    std::size_t rpos = start;
-    std::size_t wpos = 0;
-    while (rpos < end_quote) {
-      if (buf[rpos] != '\\') {
-        const auto* escape = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
-        const std::size_t stop = escape ? static_cast<std::size_t>(escape - buf) : end_quote;
-        std::memcpy(dst + wpos, buf + rpos, stop - rpos);
-        wpos += stop - rpos;
-        rpos = stop;
-        if (rpos == end_quote) break;
-      }
-      const unsigned char uc = static_cast<unsigned char>(buf[rpos]);
-      const char c = buf[rpos++];
-      if (c == '\\') {
-        if (rpos >= end_quote) {
-          set_error(e, error_code::unexpected_eof, quote_pos);
-          return false;
-        }
-        const char esc = buf[rpos++];
-        switch (esc) {
-          case '"': dst[wpos++] = '"'; break;
-          case '\\': dst[wpos++] = '\\'; break;
-          case '/': dst[wpos++] = '/'; break;
-          case 'b': dst[wpos++] = '\b'; break;
-          case 'f': dst[wpos++] = '\f'; break;
-          case 'n': dst[wpos++] = '\n'; break;
-          case 'r': dst[wpos++] = '\r'; break;
-          case 't': dst[wpos++] = '\t'; break;
-          case 'u': {
-            std::uint32_t cp = 0;
-            if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
-              set_error(e, error_code::invalid_unicode_escape, rpos);
-              return false;
-            }
-            if (cp >= 0xD800u && cp <= 0xDBFFu) {
-              if (rpos + 2 > size || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
-                set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                return false;
-              }
-              rpos += 2;
-              std::uint32_t low = 0;
-              if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
-                set_error(e, error_code::invalid_unicode_escape, rpos);
-                return false;
-              }
-              if (low < 0xDC00u || low > 0xDFFFu) {
-                set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                return false;
-              }
-              const std::uint32_t hi = cp - 0xD800u;
-              const std::uint32_t lo = low - 0xDC00u;
-              cp = 0x10000u + ((hi << 10) | lo);
-            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-              set_error(e, error_code::invalid_utf16_surrogate, rpos);
-              return false;
-            }
-            detail::write_utf8_insitu(dst, wpos, cp);
-            break;
-          }
-          default:
-            set_error(e, error_code::invalid_escape, rpos - 1);
-            return false;
-        }
-        continue;
-      }
-      if (uc <= 0x1F) {
-        set_error(e, error_code::invalid_string, rpos - 1);
-        return false;
-      }
-      dst[wpos++] = c;
-    }
-
-    out = std::string_view(dst, wpos);
-    i = end_quote + 1;
-    return true;
+    return detail::decode_readonly_string(*this, doc->resource(), out, e, quote_pos, start);
   }
 
   sv_value parse_array(std::size_t depth, error& e) {
@@ -5236,26 +5278,11 @@ struct owning_view_parser {
       }
 
       std::string_view key;
-      if (!parse_string(key, e)) return nullptr;
-
-      if (i >= size) {
-        set_error(e, error_code::unexpected_eof);
+      if (detail::short_object_key(buf, size, i, key)) {
+        key = copy_span(key.data(), key.size());
+      } else if (!detail::parse_full_key(*this, key, e)) {
         return nullptr;
       }
-      if (buf[i] != ':') {
-        if (static_cast<unsigned char>(buf[i]) <= static_cast<unsigned char>(' ')) {
-          detail::skip_ws(buf, size, i);
-          if (i >= size) {
-            set_error(e, error_code::unexpected_eof);
-            return nullptr;
-          }
-        }
-        if (buf[i] != ':') {
-          set_error(e, error_code::expected_colon);
-          return nullptr;
-        }
-      }
-      ++i;
 
       detail::skip_ws(buf, size, i);
       sv_value v = parse_value(depth, e);
@@ -5337,19 +5364,16 @@ struct no_string_parser {
     i = 0;
     backing = nullptr;
 
-    error err;
-    detail::skip_ws(buf, size, i);
-    doc->root() = parse_value(0, err);
-    if (err) return err;
-
-    detail::skip_ws(buf, size, i);
-    if (opt.require_eof && i != size) {
-      set_error(err, error_code::trailing_characters);
-      return err;
-    }
-    return err;
+    return detail::parse_root<false>(*this, d.root(), [this](std::string_view token) {
+      return number_token_view(0, token.size());
+    });
   }
 
+#if defined(_MSC_VER)
+  __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
   void set_error(error& e, error_code code, std::size_t at = std::numeric_limits<std::size_t>::max()) {
     if (e) return;
     e.code = code;
@@ -5660,40 +5684,15 @@ struct insitu_parser {
     line_scan_pos = 0;
     source_line = source_column = 1;
 
-    error err;
-    detail::skip_ws(buf, size, i);
-    d.root_ = parse_value(0, err);
-    if (err) return err;
-
-    detail::skip_ws(buf, size, i);
-    if (opt.require_eof && i != size) {
-      set_error(err, error_code::trailing_characters);
-      return err;
-    }
-    return err;
+    return detail::parse_root<true>(*this, d.root_, [](std::string_view token) {
+      return token;
+    });
   }
 
   document_parse_result run() {
     document_parse_result r;
     r.doc = std::move(*doc);
-    // Reset state to point into moved document.
-    doc = &r.doc;
-    buf = doc->buffer_.empty() ? nullptr : &doc->buffer_[0];
-    size = doc->buffer_.size();
-    s = doc->buffer();
-    i = 0;
-    line_scan_pos = 0;
-    source_line = source_column = 1;
-
-    detail::skip_ws(buf, size, i);
-    doc->root_ = parse_value(0, r.err);
-    if (r.err) return r;
-
-    detail::skip_ws(buf, size, i);
-    if (opt.require_eof && i != size) {
-      set_error(r.err, error_code::trailing_characters);
-      return r;
-    }
+    r.err = run_inplace(r.doc);
     return r;
   }
 
@@ -5739,8 +5738,18 @@ struct insitu_parser {
         if (!parse_string(out, e)) return nullptr;
         return sv_value(out);
       }
-      case '[': return parse_array(depth + 1, e);
-      case '{': return parse_object(depth + 1, e);
+      case '[':
+        if (size - i >= 2 && buf[i + 1] == ']') {
+          i += 2;
+          return sv_value::make_array(doc->resource());
+        }
+        return parse_array(depth + 1, e);
+      case '{':
+        if (size - i >= 2 && buf[i + 1] == '}') {
+          i += 2;
+          return sv_value::make_object(doc->resource());
+        }
+        return parse_object(depth + 1, e);
       default: {
         if (c == '-' || (c >= '0' && c <= '9')) {
           detail::number_value num;
@@ -5820,6 +5829,13 @@ struct insitu_parser {
     // Prefix [start, i) is already in-place; begin writing at the first escape.
     std::size_t rpos = i;
     std::size_t wpos = i;
+    // Validated bytes inside a JSON string contain no source newlines.
+    // Only the prefix before the opening quote needs a newline search.
+    auto track_decoded_newline = [&] {
+      if (line_scan_pos < quote_pos) track_position_to(quote_pos);
+      source_column += rpos - line_scan_pos;
+      line_scan_pos = rpos;
+    };
     while (rpos < size) {
       const std::size_t stop = detail::scan_string_special(buf, size, rpos);
       if (stop != rpos) {
@@ -5848,7 +5864,7 @@ struct insitu_parser {
             case '/': buf[wpos++] = '/'; break;
             case 'b': buf[wpos++] = '\b'; break;
             case 'f': buf[wpos++] = '\f'; break;
-            case 'n': track_position_to(rpos); buf[wpos++] = '\n'; break;
+            case 'n': track_decoded_newline(); buf[wpos++] = '\n'; break;
             case 'r': buf[wpos++] = '\r'; break;
             case 't': buf[wpos++] = '\t'; break;
             case 'u': {
@@ -5858,7 +5874,7 @@ struct insitu_parser {
                 return false;
               }
               if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                if (rpos + 2 > size || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
+                if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
                   set_error(e, error_code::invalid_utf16_surrogate, rpos);
                   return false;
                 }
@@ -5879,7 +5895,7 @@ struct insitu_parser {
                 set_error(e, error_code::invalid_utf16_surrogate, rpos);
                 return false;
               }
-              if (cp == 0x0Au) track_position_to(rpos);
+              if (cp == 0x0Au) track_decoded_newline();
               detail::write_utf8_insitu(buf, wpos, cp);
               break;
             }
@@ -6098,26 +6114,8 @@ struct insitu_parser {
       }
 
       std::string_view key;
-      if (!parse_string(key, e)) return nullptr;
-
-      if (i >= size) {
-        set_error(e, error_code::unexpected_eof);
+      if (!detail::short_object_key(buf, size, i, key) && !detail::parse_full_key(*this, key, e))
         return nullptr;
-      }
-      if (buf[i] != ':') {
-        if (static_cast<unsigned char>(buf[i]) <= static_cast<unsigned char>(' ')) {
-          detail::skip_ws(buf, size, i);
-          if (i >= size) {
-            set_error(e, error_code::unexpected_eof);
-            return nullptr;
-          }
-        }
-        if (buf[i] != ':') {
-          set_error(e, error_code::expected_colon);
-          return nullptr;
-        }
-      }
-      ++i;
 
       detail::skip_ws(buf, size, i);
       sv_value v = parse_value(depth, e);
@@ -6300,23 +6298,15 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
     // Heuristic: for float-heavy no-string inputs above a modest size, prefer
     // keeping a backing buffer so number tokens can be views into that single
     // copy (instead of per-token arena materialization).
-    bool fp_heavy = false;
-    {
-      const std::size_t probe = (json.size() < 4096u) ? json.size() : 4096u;
-      const void* dot = std::memchr(json.data(), '.', probe);
-      const void* e1 = std::memchr(json.data(), 'e', probe);
-      const void* e2 = std::memchr(json.data(), 'E', probe);
-      fp_heavy = (dot != nullptr) || (e1 != nullptr) || (e2 != nullptr);
-    }
-
-    // For very large float-heavy inputs, it is typically faster to keep a backing
-    // buffer (raw number tokens become views into that single copy).
-    // For small/medium inputs, allocating/storing a backing buffer inside `document`
-    // can be slower than the no-string path due to per-parse heap allocation.
     constexpr std::size_t kFpBackedMinBytes = 16u * 1024u * 1024u;
-    const bool prefer_backing_buffer = fp_heavy && (json.size() >= kFpBackedMinBytes);
-
-    if (!prefer_backing_buffer || opt.max_depth < 2 || !opt.require_eof) {
+    bool prefer_backing_buffer = false;
+    if (json.size() >= kFpBackedMinBytes && opt.max_depth >= 2 && opt.require_eof) {
+      constexpr std::size_t probe = 4096;
+      prefer_backing_buffer = std::memchr(json.data(), '.', probe) ||
+                              std::memchr(json.data(), 'e', probe) ||
+                              std::memchr(json.data(), 'E', probe);
+    }
+    if (!prefer_backing_buffer) {
       r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), /*no_strings=*/true));
       no_string_parser p;
       p.opt = opt;
@@ -6335,9 +6325,8 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         r.doc.reserve_buffer(json.size());
         r.doc.root() = sv_value(nullptr);
         r.doc.arena().clear();
-        r.doc.buffer_.resize(json.size());
+        r.doc.buffer_.assign(json.data(), json.size());
         char* dst = r.doc.buffer_.data();
-        if (json.size() != 0) std::memcpy(dst, json.data(), json.size());
 
         const std::string_view src(dst, json.size());
         auto set_err_abs = [&](error_code code, std::size_t abs_off) {
@@ -6632,8 +6621,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
     r.doc.reserve_buffer(json.size());
     r.doc.root() = sv_value(nullptr);
     r.doc.arena().clear();
-    r.doc.buffer_.resize(json.size());
-    if (json.size() != 0) std::memcpy(r.doc.buffer_.data(), json.data(), json.size());
+    r.doc.buffer_.assign(json.data(), json.size());
     r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), /*no_strings=*/false));
     {
       insitu_parser p;
@@ -6650,9 +6638,6 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
   // - Parse each slice in parallel, allocating only from that thread's slice.
   // - Write results into preallocated root storage (no deep-copy).
   {
-    // Avoid the extra full-buffer scan on small inputs. We'll only attempt the
-    // MT path for large top-level containers, and for that case we fuse
-    // "copy input into document buffer" + "span scan" into a single pass.
     const unsigned threads = detail::effective_threads(0);
     if (threads > 1 && opt.max_depth > 0 && json.size() >= static_cast<std::size_t>(CHJSON_PARSE_MT_MIN_BYTES)) {
       std::size_t top_i = 0;
@@ -6664,12 +6649,11 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         r.doc.reserve_buffer(json.size());
         r.doc.root() = sv_value(nullptr);
         r.doc.arena().clear();
-        r.doc.buffer_.resize(json.size());
+        r.doc.buffer_.assign(json.data(), json.size());
 
-        char* dst = r.doc.buffer_.data();
-        const char* in = json.data();
-        const std::size_t nbytes = json.size();
-        const std::string_view src(dst, nbytes);
+        const auto src = r.doc.buffer();
+        const char* in = src.data();
+        const std::size_t nbytes = src.size();
 
         const std::size_t min_avg = static_cast<std::size_t>(CHJSON_PARSE_MT_MIN_AVG_SPAN_BYTES);
         const std::size_t max_spans_for_avg = (min_avg == 0) ? (std::numeric_limits<std::size_t>::max)()
@@ -6694,15 +6678,13 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         std::size_t first = open + 1;
         detail::skip_ws(json, first);
         if (first >= json.size()) {
-          // Still copy the buffer for consistent offsets.
-          std::memcpy(dst, in, nbytes);
           set_err_abs(error_code::unexpected_eof, json.size());
           return r;
         }
 
         const char close_ch = (top == '[') ? ']' : '}';
 
-        // Copy + scan in a single pass.
+        // Scan the document buffer directly so span offsets and views agree.
         std::size_t cur = first;
         bool in_str = false;
         int depth = 1;
@@ -6710,21 +6692,8 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         std::size_t close_pos = std::numeric_limits<std::size_t>::max();
         bool mt_abort = false;
 
-        // Copy the prefix [0, first) upfront (no scanning work needed there).
-        if (first > 0) std::memcpy(dst, in, first);
-
         std::size_t pos = first;
-        while (pos < nbytes) {
-          if (mt_abort) {
-            std::memcpy(dst + pos, in + pos, nbytes - pos);
-            break;
-          }
-          if (closed) {
-            // Copy the remainder and stop scanning.
-            std::memcpy(dst + pos, in + pos, nbytes - pos);
-            break;
-          }
-
+        while (pos < nbytes && !closed && !mt_abort) {
           if (in_str) {
             // Fast-skip string content by jumping to the next '"' using memchr.
             // Only take a small slow-path when we see an escaped quote.
@@ -6733,14 +6702,11 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
             while (true) {
               const void* qv = std::memchr(p, '"', static_cast<std::size_t>(endp - p));
               if (qv == nullptr) {
-                std::memcpy(dst + pos, in + pos, nbytes - pos);
                 set_err_abs(error_code::unexpected_eof, nbytes);
                 return r;
               }
               const char* q = static_cast<const char*>(qv);
               const std::size_t qpos = static_cast<std::size_t>(q - in);
-
-              std::memcpy(dst + pos, in + pos, (qpos + 1) - pos);
 
               // Count consecutive backslashes immediately preceding the quote.
               std::size_t bs = 0;
@@ -6768,9 +6734,8 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
 
           // Not in string: SWAR-skip blocks with no special characters.
 #if CHJSON_PARSE_MT_SCAN_WORD
-          if (pos + 8 <= nbytes) {
+          if (nbytes - pos >= 8) {
             const std::uint64_t v = detail::swar_load(in + pos);
-            detail::swar_store(dst + pos, v);
 
             const std::uint64_t any = detail::swar_eq_fast(v, '"') | detail::swar_eq_fast(v, '[') |
                                       detail::swar_eq_fast(v, ']') | detail::swar_eq_fast(v, '{') |
@@ -6835,10 +6800,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
               }
             }
 
-            if (mt_abort) {
-              std::memcpy(dst + pos, in + pos, nbytes - pos);
-              break;
-            }
+            if (mt_abort) break;
 
             // If we didn't break out (still not in_str and not closed), advance past the block.
             if (!in_str && !closed) pos += 8;
@@ -6848,7 +6810,6 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
 
           // Scalar tail / fallback.
           const char c = in[pos];
-          dst[pos] = c;
           if (c == '"') {
             in_str = true;
             ++pos;
@@ -6890,7 +6851,6 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
             if (spans.size() > max_spans_for_avg) {
               mt_abort = true;
               ++pos;
-              std::memcpy(dst + pos, in + pos, nbytes - pos);
               break;
             }
             cur = pos + 1;
@@ -7067,137 +7027,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
 
           bool parse_escaped_string(std::string_view& out, error& e,
                                       std::size_t quote_pos, std::size_t start) {
-            // Escaped: two-pass decode into the arena.
-            const std::size_t first_escape = i;
-            std::size_t end_quote = std::numeric_limits<std::size_t>::max();
-            {
-              std::size_t scan = first_escape;
-              while (scan < size) {
-                scan = detail::scan_string_special(buf, size, scan);
-                if (scan == size) break;
-                const unsigned char uc = static_cast<unsigned char>(buf[scan]);
-                if (uc >= 0x80) {
-                  if (!detail::consume_utf8_run(buf, size, scan)) {
-                    set_error(e, error_code::invalid_string, scan);
-                    return false;
-                  }
-                  continue;
-                }
-                const char c = buf[scan++];
-                if (c == '"') {
-                  end_quote = scan - 1;
-                  break;
-                }
-                if (c == '\\') {
-                  // Consume adjacent escapes together. Their backslashes already delimit
-                  // the runs, so there is no plain-text or UTF-8 span to scan between them.
-                  do {
-                    if (scan >= size) {
-                      set_error(e, error_code::unexpected_eof, quote_pos);
-                      return false;
-                    }
-                    const char esc = buf[scan++];
-                    if (esc == 'u') {
-                      if (size - scan < 4) {
-                        set_error(e, error_code::unexpected_eof, quote_pos);
-                        return false;
-                      }
-                      scan += 4;
-                    }
-                    if (scan == size || buf[scan] != '\\') break;
-                    ++scan;
-                  } while (true);
-                  continue;
-                }
-                if (uc <= 0x1F) {
-                  set_error(e, error_code::invalid_string, scan - 1);
-                  return false;
-                }
-              }
-            }
-
-            if (end_quote == std::numeric_limits<std::size_t>::max()) {
-              set_error(e, error_code::unexpected_eof, quote_pos);
-              return false;
-            }
-
-            const std::size_t raw_len = end_quote - start;
-            char* dst = (raw_len != 0) ? static_cast<char*>(mr->allocate(raw_len, alignof(char))) : nullptr;
-            std::size_t rpos = start;
-            std::size_t wpos = 0;
-            while (rpos < end_quote) {
-              if (buf[rpos] != '\\') {
-                const auto* escape = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
-                const std::size_t stop = escape ? static_cast<std::size_t>(escape - buf) : end_quote;
-                std::memcpy(dst + wpos, buf + rpos, stop - rpos);
-                wpos += stop - rpos;
-                rpos = stop;
-                if (rpos == end_quote) break;
-              }
-              const unsigned char uc = static_cast<unsigned char>(buf[rpos]);
-              const char c = buf[rpos++];
-              if (c == '\\') {
-                if (rpos >= end_quote) {
-                  set_error(e, error_code::unexpected_eof, quote_pos);
-                  return false;
-                }
-                const char esc = buf[rpos++];
-                switch (esc) {
-                  case '"': dst[wpos++] = '"'; break;
-                  case '\\': dst[wpos++] = '\\'; break;
-                  case '/': dst[wpos++] = '/'; break;
-                  case 'b': dst[wpos++] = '\b'; break;
-                  case 'f': dst[wpos++] = '\f'; break;
-                  case 'n': dst[wpos++] = '\n'; break;
-                  case 'r': dst[wpos++] = '\r'; break;
-                  case 't': dst[wpos++] = '\t'; break;
-                  case 'u': {
-                    std::uint32_t cp = 0;
-                    if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
-                      set_error(e, error_code::invalid_unicode_escape, rpos);
-                      return false;
-                    }
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                      if (rpos + 2 > size || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
-                        set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                        return false;
-                      }
-                      rpos += 2;
-                      std::uint32_t low = 0;
-                      if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
-                        set_error(e, error_code::invalid_unicode_escape, rpos);
-                        return false;
-                      }
-                      if (low < 0xDC00u || low > 0xDFFFu) {
-                        set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                        return false;
-                      }
-                      const std::uint32_t hi = cp - 0xD800u;
-                      const std::uint32_t lo = low - 0xDC00u;
-                      cp = 0x10000u + ((hi << 10) | lo);
-                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-                      set_error(e, error_code::invalid_utf16_surrogate, rpos);
-                      return false;
-                    }
-                    detail::write_utf8_insitu(dst, wpos, cp);
-                    break;
-                  }
-                  default:
-                    set_error(e, error_code::invalid_escape, rpos - 1);
-                    return false;
-                }
-                continue;
-              }
-              if (uc <= 0x1F) {
-                set_error(e, error_code::invalid_string, rpos - 1);
-                return false;
-              }
-              dst[wpos++] = c;
-            }
-
-            out = std::string_view(dst, wpos);
-            i = end_quote + 1;
-            return true;
+            return detail::decode_readonly_string(*this, mr, out, e, quote_pos, start);
           }
 
           sv_value parse_value(std::size_t depth, error& e) {
@@ -7319,26 +7149,8 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
               }
 
               std::string_view key;
-              if (!parse_string(key, e)) return nullptr;
-
-              if (i >= size) {
-                set_error(e, error_code::unexpected_eof);
+              if (!detail::short_object_key(buf, size, i, key) && !detail::parse_full_key(*this, key, e))
                 return nullptr;
-              }
-              if (buf[i] != ':') {
-                if (static_cast<unsigned char>(buf[i]) <= static_cast<unsigned char>(' ')) {
-                  detail::skip_ws(buf, size, i);
-                  if (i >= size) {
-                    set_error(e, error_code::unexpected_eof);
-                    return nullptr;
-                  }
-                }
-                if (buf[i] != ':') {
-                  set_error(e, error_code::expected_colon);
-                  return nullptr;
-                }
-              }
-              ++i;
 
               detail::skip_ws(buf, size, i);
               sv_value v = parse_value(depth, e);
@@ -7607,45 +7419,44 @@ inline document parse_in_situ_or_throw(std::string json, parse_options opt = {})
   return std::move(r.doc);
 }
 
-inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, int indent = 0) {
-  // Keep the signature but avoid pretty-branching in the hot (compact) path.
-  auto dump_number = [&](const sv_number_value& n) {
-    if (n.is_int()) {
-      detail::dump_int64(out, n.int_value());
-      return;
-    }
-    if (n.has_raw()) {
-      out.append(n.raw_data, static_cast<std::size_t>(n.raw_size()));
-      return;
-    }
-    detail::dump_double(out, n.double_value());
-  };
+inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, int indent = 0);
 
+namespace detail {
+inline void dump_number(std::string& out, const sv_number_value& n) {
+  if (n.is_int()) {
+    detail::dump_int64(out, n.int_value());
+    return;
+  }
+  if (n.has_raw()) {
+    out.append(n.raw_data, static_cast<std::size_t>(n.raw_size()));
+    return;
+  }
+  detail::dump_double(out, n.double_value());
+}
+
+inline bool dump_scalar(std::string& out, const sv_value& x) {
+  switch (x.type()) {
+    case sv_value::kind::null:
+      out.append("null", 4);
+      return true;
+    case sv_value::kind::boolean:
+      if (x.as_bool()) out.append("true", 4);
+      else out.append("false", 5);
+      return true;
+    case sv_value::kind::number:
+      dump_number(out, x.u.num);
+      return true;
+    case sv_value::kind::string:
+      detail::dump_escaped(out, x.as_string_view());
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, int indent) {
   if (!pretty) {
-    // Tiny-payload fast path:
-    // - Array of objects whose members are all scalars (the benchmark payload shape)
-    // - Object whose members are all scalars
-    // Avoids stack-machine overhead and repeated kind checks.
-    auto dump_shallow_scalar = [&](const sv_value& x) -> bool {
-      switch (x.type()) {
-        case sv_value::kind::null:
-          out.append("null", 4);
-          return true;
-        case sv_value::kind::boolean:
-          if (x.as_bool()) out.append("true", 4);
-          else out.append("false", 5);
-          return true;
-        case sv_value::kind::number:
-          dump_number(x.u.num);
-          return true;
-        case sv_value::kind::string:
-          detail::dump_escaped(out, x.as_string_view());
-          return true;
-        default:
-          return false;
-      }
-    };
-
+    // Write flat arrays and objects directly before setting up the traversal stack.
     // If a nested value ends the shallow path, keep the completed root prefix
     // and resume the iterative writer at that member/element. A late nested
     // value must not make us serialize a large prefix twice.
@@ -7669,7 +7480,7 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
         if (i) out.push_back(',');
         detail::dump_escaped(out, data[i].first);
         out.push_back(':');
-        if (!dump_shallow_scalar(data[i].second)) return false;
+        if (!dump_scalar(out, data[i].second)) return false;
       }
       out.push_back('}');
       return true;
@@ -7694,14 +7505,13 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
         resume_mark = i ? out.size() : shallow_mark;
         if (i) out.push_back(',');
         const sv_value& e = data[i];
-        if (dump_shallow_scalar(e)) continue;
+        if (dump_scalar(out, e)) continue;
         if (!dump_shallow_object_of_scalars(e)) return false;
       }
       out.push_back(']');
       return true;
     };
 
-    if (dump_shallow_scalar(v)) return;
     if (try_dump_shallow()) return;
     out.resize(resume_mark);
 
@@ -7735,7 +7545,7 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
           --sp;
           break;
         case sv_value::kind::number:
-          dump_number(cur.u.num);
+          dump_number(out, cur.u.num);
           --sp;
           break;
         case sv_value::kind::string:
@@ -7770,7 +7580,7 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
               else out.append("false", 5);
               break;
             case sv_value::kind::number:
-              dump_number(elem.u.num);
+              dump_number(out, elem.u.num);
               break;
             case sv_value::kind::string:
               detail::dump_escaped(out, elem.as_string_view());
@@ -7819,7 +7629,7 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
               else out.append("false", 5);
               break;
             case sv_value::kind::number:
-              dump_number(kv.second.u.num);
+              dump_number(out, kv.second.u.num);
               break;
             case sv_value::kind::string:
               detail::dump_escaped(out, kv.second.as_string_view());
@@ -7844,19 +7654,7 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
   }
 
   switch (v.type()) {
-    case sv_value::kind::null:
-      out.append("null", 4);
-      return;
-    case sv_value::kind::boolean:
-      if (v.as_bool()) out.append("true", 4);
-      else out.append("false", 5);
-      return;
-    case sv_value::kind::number:
-      dump_number(v.u.num);
-      return;
-    case sv_value::kind::string:
-      detail::dump_escaped(out, v.as_string_view());
-      return;
+    default: return; // Scalar values are handled by dump_to().
     case sv_value::kind::array: {
       const auto& a = v.as_array();
       out.push_back('[');
@@ -7864,8 +7662,8 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
       for (std::size_t idx = 0; idx < a.size(); ++idx) {
         detail::dump_indent(out, indent + 2);
         dump_to(out, a[idx], /*pretty=*/true, indent + 2);
-        if (idx + 1 != a.size()) out.push_back(',');
-        out.push_back('\n');
+        if (idx + 1 != a.size()) out.append(",\n", 2);
+        else out.push_back('\n');
       }
       if (!a.empty()) detail::dump_indent(out, indent);
       out.push_back(']');
@@ -7880,14 +7678,20 @@ inline void dump_to(std::string& out, const sv_value& v, bool pretty = false, in
         detail::dump_escaped(out, o[idx].first);
         out.append(": ", 2);
         dump_to(out, o[idx].second, /*pretty=*/true, indent + 2);
-        if (idx + 1 != o.size()) out.push_back(',');
-        out.push_back('\n');
+        if (idx + 1 != o.size()) out.append(",\n", 2);
+        else out.push_back('\n');
       }
       if (!o.empty()) detail::dump_indent(out, indent);
       out.push_back('}');
       return;
     }
   }
+}
+
+} // namespace detail
+
+inline void dump_to(std::string& out, const sv_value& v, bool pretty, int indent) {
+  if (!detail::dump_scalar(out, v)) detail::dump_container_to(out, v, pretty, indent);
 }
 
 // Forward declaration: forced-mt dump() wrapper calls this.
@@ -7931,6 +7735,22 @@ inline std::size_t estimate_dump_reserve(const sv_value& v, bool pretty) {
 } // namespace detail
 
 inline std::string dump(const sv_value& v, bool pretty = false) {
+  // Scalar output has no traversal or parallel scheduling cost to estimate.
+  if (v.is_null()) return "null";
+  if (v.is_bool()) return v.as_bool() ? "true" : "false";
+  if (v.is_number()) {
+    const auto& n = v.u.num;
+    if (n.has_raw() && !n.is_int()) return std::string(n.raw_data, n.raw_size());
+    std::string out;
+    if (n.is_int()) detail::dump_int64(out, n.int_value());
+    else detail::dump_double(out, n.double_value());
+    return out;
+  }
+  if (v.is_string() && v.as_string_view().size() <= 16) {
+    std::string out;
+    detail::dump_escaped(out, v.as_string_view());
+    return out;
+  }
   struct dump_reserve_hints {
     std::size_t compact{0};
     std::size_t pretty{0};

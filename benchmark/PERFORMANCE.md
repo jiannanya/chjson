@@ -4,6 +4,78 @@ The public API and C++17 requirement are unchanged. The changes use bounded load
 unsigned integer arithmetic and standard library facilities; they require neither
 CPU-specific flags nor padded input.
 
+## December 2026 optimization round
+
+The baseline is the header at `e8404796e3fb2578182fc2869c7b601991507e50`, the revision immediately before this round. Both binaries use the current benchmark source and the same C++17 Release flags. Measurements were made on an Apple M4 Max with Apple Clang 17. Each workload has five independent process pairs with alternating order and three timed runs per process.
+
+The string scanner checks long ASCII runs in fixed-size blocks that the compiler can vectorize. UTF-8 validation groups adjacent scalars of the same width and falls back to individual validation at the first unclassified block. Plain object keys up to 31 bytes can consume their colon in the same scan. A shared read-only escape decoder copies the validated prefix once and reserves a tighter bound on decoded bytes. In-situ decoding skips newline searches in already validated string content while retaining source error positions.
+
+Complete short scalar documents skip recursive dispatch. Number scanning handles short integer prefixes and decimal suffixes separately. Integer output writes groups of decimal digits into a bounded buffer. Compact and pretty scalar output bypass container traversal, short quoted strings use one append, and pretty indentation uses a bulk append. The parallel span splitter scans a single bulk copy in the document buffer. Single-document batches bypass thread-pool submission. Public parse and dump APIs, depth limits, number conversion backends, and the input ownership rules are preserved.
+
+### Local throughput
+
+Each entry is candidate throughput divided by baseline throughput. The complete report includes absolute speeds and every sample for all 30 workloads and 188 operation/workload combinations. [Machine-readable measurements](results/2026-12-01-arm64.json)
+
+| Input | Parse DOM | In situ | Borrowed view | Owning view | Dump | Dump reuse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| small_object | 1.08× | 1.10× | 1.12× | 1.16× | 1.07× | 1.09× |
+| objects | 1.02× | 1.04× | 1.05× | 1.07× | 1.02× | 1.05× |
+| integers | 1.13× | 1.16× | 1.21× | 1.13× | 1.22× | 1.20× |
+| floats | 1.09× | 1.11× | 1.12× | 1.09× | 1.06× | 1.08× |
+| strings | 1.48× | 1.48× | 1.65× | 1.46× | 1.71× | 1.73× |
+| dense_escapes | 1.72× | 1.71× | 1.56× | 1.51× | 3.15× | 3.16× |
+| utf8_strings | 4.06× | 4.07× | 4.41× | 3.50× | 1.72× | 1.73× |
+| mixed_utf8 | 1.50× | 1.50× | 1.46× | 1.41× | 1.69× | 1.74× |
+| mixed_numbers | 1.13× | 1.14× | 1.15× | 1.13× | 1.20× | 1.16× |
+| mixed_records | 1.00× | 1.02× | 1.12× | 1.09× | 0.98× | 1.01× |
+| mt_objects_8m | 1.18× | 1.23× | 1.29× | 1.34× | 1.12× | 1.61× |
+
+Across the 188 cells, the median throughput ratio was **1.23×** and the equal-weight geometric mean was **1.34×**. The process medians favored the candidate in 185 cells. The host was shared during the measurements. We repeated all 3 cells where either the ratio of medians or the median of five paired ratios was below 1.00, using 21 alternating pairs per operation. The lowest follow-up paired median was 1.007× for `mixed_records` / `parse(dom)`. The JSON includes all primary and follow-up samples.
+
+Two archived JSON reports from this repository added file-based coverage. Eleven alternating pairs per operation across both files gave median ratios of 0.99× to 1.08×. For a one-document batch, five independent samples of 20,000 calls gave a median of 4,953 ns/call on the baseline and 89 ns/call on the candidate.
+
+An additional 11 independent process pairs isolated the empty-container workload, which varied widely during tuning. The borrowed-view parser won 8 of the 11 pairs. Its median paired ratio was 1.065×.
+
+A longer file comparison used 31 pairs of 90 iterations per operation. Median ratios ranged from 0.996× to 1.069×. The weakest result was 2026-10-13-arm64-followup.json / `dump(dom)`. Small differences on these files should be interpreted alongside both sets of raw pairs.
+
+### Stopping point
+
+Doubling the ASCII and UTF-8 block widths gave a median of 0.989× relative to the retained implementation. The slowest cell was `utf8_strings` / `parse(in_situ)` at 0.536×.
+Moving read-only escape decoding into one non-templated routine gave a median of 0.998× relative to the retained implementation. The slowest cell was `dense_escapes` / `parse(view_reuse)` at 0.597×.
+Scanning indentation in larger words improved parsing the archived files while slowing compact-object and mixed-record paths. Accepting whitespace in the short-key probe also improved some mixed records at a cost to other container inputs.
+Trials with unconditional word probes for short integers and a different floating-point converter also produced workload-specific losses. The retained implementation uses the existing floating-point backends.
+
+The native Release benchmark executable grew from 258,248 to 259,520 bytes (+0.49%). The binary contains the benchmark and all exercised library modes. Individual applications instantiate a different set of functions.
+
+### Storage and correctness
+
+For the 2,000-string dense-escape payload with string length parameter 64, both read-only modes used **432,000 arena bytes**, down from **816,000**. The same check on sparse escapes went from 204,000 to 190,000 bytes. These counts describe live arena storage. Process RSS depends on the allocator and the rest of the application.
+
+All seven CTest targets passed on native ARM64 Release, ARM64 ASan + UBSan, x86_64 Release under Rosetta, and ARM64 Release with optional chfloat revision `80bd502`. The configurations exercise allocation failure injection, disabled caches, the internal allocator, strtod, low MT thresholds and disabled RTTI. The primary throughput matrix uses the checkout's default floating-point backend without optional chfloat headers. The JSON includes a separate numeric throughput comparison with the same `80bd502` backend on both sides.
+
+Two deterministic differential corpora contained 60,000 inputs each. Across five parse APIs, both revisions produced the same error codes, offsets, line/column numbers, and serialized-output digests. The corpora cover structured documents, short roots, truncation, malformed tokens, depth limits, trailing data and prefix parsing.
+
+The repository also references optional chfloat revision `c504782`. When explicitly supplied, this dependency returns an incorrect double for some long mantissas, including `0.1333333333333333333`. Both the unmodified baseline and the candidate failed the same five configurations on the existing long-number test. Calling that version of chfloat directly reproduced the discrepancy. These runs are separate from the four passing builds above.
+
+### Reproduce this round
+
+```sh
+mkdir -p build/dec-base/include/chjson
+git show e8404796:include/chjson/chjson.hpp > build/dec-base/include/chjson/chjson.hpp
+cmake -S . -B build/dec-check -DCMAKE_BUILD_TYPE=Release \
+  -DCHJSON_BUILD_CONFIG_TESTS=ON -DCHJSON_BUILD_BENCHMARKS=ON \
+  -DCHJSON_BASELINE_INCLUDE="$PWD/build/dec-base/include"
+cmake --build build/dec-check --config Release --parallel
+ctest --test-dir build/dec-check -C Release --output-on-failure
+python3 benchmark/compare_baseline.py --baseline build/dec-check/chjson_baseline_bench \
+  --candidate build/dec-check/chjson_bench --extended --short-scalars \
+  --runs 3 --samples 5 --output build/dec-check/throughput.json
+```
+
+Use the executables under `Release` with a multi-configuration generator. The measurements apply to the listed hardware, toolchain and inputs.
+
+## October 2026 optimization rounds
+
 - Number scanning and integer conversion share a pass. Long integer runs combine
   eight digits at a time and check the signed range after validation; oversized
   integers retain their original tokens. A bounded scalar path handles input

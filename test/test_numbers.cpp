@@ -1,6 +1,7 @@
 #include "test_common.hpp"
 
 #include <limits>
+#include <random>
 #include <string>
 
 using namespace chjson;
@@ -101,8 +102,34 @@ static void test_programmatic_nan_inf_dump_throws() {
   }
 }
 
+static void test_integer_output() {
+  auto check = [](std::int64_t n) {
+    char buffer[32];
+    const auto end = std::to_chars(buffer, buffer + sizeof(buffer), n);
+    const std::string expected(buffer, end.ptr);
+    std::string appended = "prefix";
+    dump_to(appended, sv_value::integer(n));
+    CHJSON_CHECK(appended == "prefix" + expected);
+    CHJSON_CHECK(dump(value::integer(n)) == expected);
+  };
+  check((std::numeric_limits<std::int64_t>::min)());
+  check((std::numeric_limits<std::int64_t>::max)());
+  for (std::int64_t power = 1; ; power *= 10) {
+    for (int delta = -1; delta <= 1; ++delta) {
+      check(power + delta);
+      check(-power + delta);
+    }
+    if (power > (std::numeric_limits<std::int64_t>::max)() / 10) break;
+  }
+  std::mt19937_64 rng(3617);
+  std::uniform_int_distribution<std::int64_t> values(
+      (std::numeric_limits<std::int64_t>::min)(), (std::numeric_limits<std::int64_t>::max)());
+  for (int i = 0; i < 2000; ++i) check(values(rng));
+}
+
 void test_numbers() {
   test_integer_boundaries();
+  test_integer_output();
   test_fraction_and_exponent_tokens_preserved();
   test_invalid_numbers();
   test_programmatic_nan_inf_dump_throws();
