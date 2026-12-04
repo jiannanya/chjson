@@ -59,6 +59,8 @@ if args.extended:
         ("utf8_strings", 2000, 300, "utf8_strings", 256),
         ("mt_objects_2m", 512, 100, "objects", 4096),
         ("mt_objects_8m", 2048, 30, "objects", 4096),
+        ("bmp_strings", 200, 500, "bmp_strings", 32),
+        ("unicode_escapes", 200, 300, "unicode_escapes", 32),
         ("mixed_utf8", 1024, 200, "mixed_utf8", 256),
         ("mixed_numbers", 10000, 250, "mixed_numbers", 24),
         ("mixed_records", 512, 200, "mixed_records", 48),

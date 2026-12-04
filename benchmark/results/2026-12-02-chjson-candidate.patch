@@ -1,0 +1,693 @@
+--- a/include/chjson/chjson.hpp
++++ b/include/chjson/chjson.hpp
+@@ -2263,18 +2263,40 @@
+   return table;
+ }();
+ 
+-inline std::size_t write_escape(char* dst, unsigned char byte, char esc) noexcept {
++inline constexpr std::size_t write_escape(char* dst, unsigned char byte, char esc) noexcept {
+   if (esc) {
+     dst[0] = '\\';
+     dst[1] = esc;
+     return 2;
+   }
+-  static constexpr char hex[] = "0123456789ABCDEF";
+-  std::memcpy(dst, "\\u00", 4);
++  constexpr char hex[] = "0123456789ABCDEF";
++  dst[0] = '\\';
++  dst[1] = 'u';
++  dst[2] = dst[3] = '0';
+   dst[4] = hex[byte >> 4];
+   dst[5] = hex[byte & 0xF];
+   return 6;
+ }
++
++struct alignas(8) short_escape_encoding {
++  char bytes[7]{};
++  unsigned char size = 1;
++};
++
++static_assert(sizeof(short_escape_encoding) == 8);
++
++inline constexpr auto short_escape_encodings = [] {
++  std::array<short_escape_encoding, 256> encodings{};
++  for (unsigned i = 0; i < encodings.size(); ++i) {
++    auto& e = encodings[i];
++    if (encoded_escape[i] || i < 0x20) {
++      e.size = static_cast<unsigned char>(write_escape(e.bytes, static_cast<unsigned char>(i), encoded_escape[i]));
++    } else {
++      e.bytes[0] = static_cast<char>(i);
++    }
++  }
++  return encodings;
++}();
+ 
+ // Batch adjacent escapes into a bounded local buffer. Sparse strings still copy
+ // their ordinary spans directly, while dense strings avoid one append per byte.
+@@ -2282,8 +2304,22 @@
+   const char* data = s.data();
+   const std::size_t n = s.size();
+   char escaped[256];
++  std::size_t i = 0;
++  // Consecutive escape-heavy blocks can be encoded with fixed-width copies.
++  // Plain bytes in a block have one-byte entries in the same table.
++  while (n - i >= 32 && short_escape_encodings[static_cast<unsigned char>(data[i])].size > 1 &&
++         short_escape_encodings[static_cast<unsigned char>(data[i + 1])].size > 1) {
++    char* dst = escaped;
++    for (unsigned j = 0; j < 32; ++j) {
++      const auto& entry = short_escape_encodings[static_cast<unsigned char>(data[i + j])];
++      std::memcpy(dst, &entry, sizeof(entry));
++      dst += entry.size;
++    }
++    out.append(escaped, static_cast<std::size_t>(dst - escaped));
++    i += 32;
++  }
+   std::size_t used = 0;
+-  for (std::size_t i = 0; i < n;) {
++  for (; i < n;) {
+     const unsigned char uc = static_cast<unsigned char>(data[i]);
+     const char esc = encoded_escape[uc];
+     if (used > sizeof(escaped) - 6) {
+@@ -2293,43 +2329,132 @@
+     if (esc || uc < 0x20) {
+       used += write_escape(escaped + used, uc, esc);
+     } else {
+-      out.append(escaped, used);
+-      used = 0;
+       const auto count = find_first_escape(s.substr(i));
+-      out.append(data + i, count);
++      if (count <= sizeof(escaped) - used) {
++        copy_token_bytes(escaped + used, data + i, count);
++        used += count;
++      } else {
++        if (used) out.append(escaped, used);
++        used = 0;
++        out.append(data + i, count);
++      }
+       i += count;
+       continue;
+     }
+     ++i;
+   }
+-  out.append(escaped, used);
++  if (used) out.append(escaped, used);
+ }
+ 
+ template<bool Key>
+ inline std::size_t write_short_quoted(char* quoted, std::string_view s) noexcept {
+-  std::size_t used = 1;
++  if constexpr (!Key) {
++    quoted[0] = '"';
++    char* dest = quoted + 1;
++    // Overlapping eight-byte writes need two spare bytes after the longest escape.
++    auto emit = [&](unsigned char c) {
++      const auto& e = short_escape_encodings[c];
++      std::memcpy(dest, &e, sizeof(e));
++      dest += e.size;
++    };
++    const char* src = s.data();
++    auto n = s.size();
++    while (n >= 4) {
++      emit(src[0]);
++      emit(src[1]);
++      emit(src[2]);
++      emit(src[3]);
++      src += 4;
++      n -= 4;
++    }
++    if (n >= 1) emit(src[0]);
++    if (n >= 2) emit(src[1]);
++    if (n == 3) emit(src[2]);
++    *dest++ = '"';
++    return static_cast<std::size_t>(dest - quoted);
++  } else {
++    std::size_t used = 1;
++    quoted[0] = '"';
++    for (char c : s) {
++      const auto uc = static_cast<unsigned char>(c);
++      const auto esc = encoded_escape[uc];
++      if (esc || uc < 0x20) {
++        used += write_escape(quoted + used, uc, esc);
++      } else {
++        quoted[used++] = c;
++      }
++    }
++    quoted[used++] = '"';
++    quoted[used++] = ':';
++    return used;
++  }
++}
++
++// The caller supplies between Width and 2 * Width bytes. Two bounded
++// loads cover the full string even when the starting and ending blocks overlap.
++template<unsigned Width>
++inline bool dump_plain_string_ends(std::string& out, std::string_view text) {
++  const auto tail = text.size() - Width;
++  if (!plain_string_block<Width, false>(text.data()) ||
++      !plain_string_block<Width, false>(text.data() + tail)) return false;
++  char quoted[2 + 2 * Width];
+   quoted[0] = '"';
+-  for (char c : s) {
+-    const auto uc = static_cast<unsigned char>(c);
+-    const auto esc = encoded_escape[uc];
+-    if (esc || uc < 0x20) {
+-      used += write_escape(quoted + used, uc, esc);
+-    } else {
+-      quoted[used++] = c;
+-    }
+-  }
+-  quoted[used++] = '"';
+-  if constexpr (Key) quoted[used++] = ':';
+-  return used;
+-}
+-
+-template<bool Key>
++  std::memcpy(quoted + 1, text.data(), Width);
++  std::memcpy(quoted + 1 + tail, text.data() + tail, Width);
++  quoted[text.size() + 1] = '"';
++  out.append(quoted, text.size() + 2);
++  return true;
++}
++
++template<bool Key, bool ScalarRoot = false>
+ inline void dump_quoted(std::string& out, std::string_view s) {
+   const char* data = s.data();
+   const std::size_t n = s.size();
+   // Quote short keys and values in one append, including any escapes.
+-  if (n <= 16) {
+-    char quoted[2 + 16 * 6 + Key]; // A control byte can expand to six characters.
++  if constexpr (ScalarRoot) {
++    if (n >= 4 && n <= 8) {
++      std::uint32_t first, last;
++      std::memcpy(&first, data, 4);
++      std::memcpy(&last, data + n - 4, 4);
++      if (!swar_needs_escape_mask((static_cast<std::uint64_t>(first) << 32) | last)) {
++        char quoted[10];
++        quoted[0] = '"';
++        std::memcpy(quoted + 1, &first, 4);
++        std::memcpy(quoted + 1 + n - 4, &last, 4);
++        quoted[n + 1] = '"';
++        out.append(quoted, n + 2);
++        return;
++      }
++    }
++    if (n <= 64) {
++      if (n == 1) {
++        const auto& e = short_escape_encodings[static_cast<unsigned char>(data[0])];
++        char quoted[10];
++        quoted[0] = '"';
++        std::memcpy(quoted + 1, &e, sizeof(e));
++        quoted[e.size + 1] = '"';
++        out.append(quoted, e.size + 2);
++        return;
++      }
++      if (n == 0) {
++        out.append("\"\"", 2);
++        return;
++      }
++      if (n > 16) {
++        const bool plain = n <= 32 ? dump_plain_string_ends<16>(out, s)
++                                   : dump_plain_string_ends<32>(out, s);
++        if (plain) return;
++      }
++      char quoted[4 + 64 * 6];
++      const auto used = write_short_quoted<false>(quoted, s);
++      out.append(quoted, used);
++      return;
++    }
++  } else if (n <= 16) {
++    if constexpr (!Key) {
++      if (n == 0) { out.append("\"\"", 2); return; }
++    }
++    char quoted[4 + 16 * 6 + Key];
+     const auto used = write_short_quoted<Key>(quoted, s);
+     out.append(quoted, used);
+     return;
+@@ -3493,6 +3618,7 @@
+     return static_cast<char*>(allocate(n, alignof(char)));
+   }
+ 
++
+   std::size_t min_block_size() const noexcept {
+     return initial_block_size_ ? initial_block_size_ : k_default_initial_block_size;
+   }
+@@ -3518,6 +3644,18 @@
+     return block_size;
+   }
+ 
++  static void* try_block(block* b, std::size_t bytes, std::size_t alignment) noexcept {
++    if (!b) return nullptr;
++    std::uintptr_t base = reinterpret_cast<std::uintptr_t>(b->data()) + b->used;
++    std::uintptr_t aligned = (base + (alignment - 1)) & ~(static_cast<std::uintptr_t>(alignment) - 1u);
++    const std::size_t padding = static_cast<std::size_t>(aligned - base);
++    if (padding <= b->size - b->used && bytes <= b->size - b->used - padding) {
++      b->used += padding + bytes;
++      return reinterpret_cast<void*>(aligned);
++    }
++    return nullptr;
++  }
++
+   void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+     if (bytes == 0) bytes = 1;
+     if (alignment == 0) alignment = alignof(std::max_align_t);
+@@ -3526,21 +3664,14 @@
+       throw std::bad_alloc();
+     }
+ 
+-    auto try_block = [&](block* b) -> void* {
+-      if (!b) return nullptr;
+-      std::uintptr_t base = reinterpret_cast<std::uintptr_t>(b->data()) + b->used;
+-      std::uintptr_t aligned = (base + (alignment - 1)) & ~(static_cast<std::uintptr_t>(alignment) - 1u);
+-      const std::size_t padding = static_cast<std::size_t>(aligned - base);
+-      if (padding <= b->size - b->used && bytes <= b->size - b->used - padding) {
+-        b->used += padding + bytes;
+-        return reinterpret_cast<void*>(aligned);
+-      }
+-      return nullptr;
+-    };
+-
++    if (void* ptr = try_block(current_, bytes, alignment)) return ptr;
++    return allocate_next(bytes, alignment);
++  }
++
++  void* allocate_next(std::size_t bytes, std::size_t alignment) {
+     // Try current and subsequent existing blocks first.
+-    for (block* b = current_ ? current_ : head_; b != nullptr; b = b->next) {
+-      if (void* p = try_block(b)) {
++    for (block* b = current_ ? current_->next : head_; b != nullptr; b = b->next) {
++      if (void* p = try_block(b, bytes, alignment)) {
+         current_ = b;
+         return p;
+       }
+@@ -3561,7 +3692,7 @@
+     current_ = nb;
+ 
+     // Allocate from the fresh block.
+-    if (void* p = try_block(nb)) return p;
++    if (void* p = try_block(nb, bytes, alignment)) return p;
+     throw std::bad_alloc();
+   }
+ 
+@@ -3690,9 +3821,11 @@
+ #endif
+     if (arena && arena->try_expand(old, sizeof(T) * static_cast<std::size_t>(cap), bytes)) return old;
+   }
+-  auto* data = static_cast<T*>(mr->allocate(bytes, alignof(T)));
++  const bool document_arena = arena_hint && arena_hint == mr;
++  auto* data = static_cast<T*>(document_arena ? arena_hint->allocate(bytes, alignof(T))
++                                              : mr->allocate(bytes, alignof(T)));
+   if (size) std::uninitialized_copy_n(old, size, data);
+-  if (old) mr->deallocate(old, sizeof(T) * static_cast<std::size_t>(cap), alignof(T));
++  if (old && !document_arena) mr->deallocate(old, sizeof(T) * static_cast<std::size_t>(cap), alignof(T));
+   return data;
+ }
+ 
+@@ -4309,6 +4442,11 @@
+ 
+   // Replace the underlying buffer content (reusing capacity) and clear arena.
+   void assign_buffer(std::string_view json) {
++    if (json.size() <= 16 && json.size() == buffer_.size() && buffer_.capacity() >= sizeof(std::string)) {
++      if (!json.empty()) std::memmove(buffer_.data(), json.data(), json.size());
++      clear();
++      return;
++    }
+     if (json.empty()) buffer_.clear();
+     else buffer_.assign(json.data(), json.size());
+     if (!buffer_.empty() && buffer_.capacity() < sizeof(std::string)) reserve_buffer(buffer_.size());
+@@ -4590,6 +4728,15 @@
+   return table;
+ }();
+ 
++// Decode four adjacent two-byte escapes. Read the entire group before
++// writing so that the destination can overlap the input during in-situ parsing.
++inline bool decode_four_escapes(const char* src, char (&decoded)[4]) noexcept {
++  if (src[0] != '\\' || src[2] != '\\' || src[4] != '\\' || src[6] != '\\') return false;
++  for (unsigned j = 0; j < 4; ++j)
++    decoded[j] = decoded_escape[static_cast<unsigned char>(src[2 * j + 1])];
++  return static_cast<bool>((decoded[0] != 0) & (decoded[1] != 0) & (decoded[2] != 0) & (decoded[3] != 0));
++}
++
+ template<class Parser>
+ inline bool decode_readonly_string(Parser& parser, std::pmr::memory_resource* mr,
+                                    std::string_view& out, error& e,
+@@ -4598,12 +4745,44 @@
+   const char* buf = parser.buf;
+   const std::size_t size = parser.size;
+   const std::size_t first_escape = parser.i;
++  // A complete short string of simple escapes can be decoded in one pass.
++  // Other inputs retain the original validation and error-reporting order.
++  constexpr std::size_t short_limit = 16;
++  if (size - start <= short_limit && buf[size - 1] == '"') {
++    char scratch[short_limit];
++    const auto prefix = first_escape - start;
++    std::size_t used = prefix;
++    std::size_t read = first_escape;
++    while (read < size - 1) {
++      const auto byte = static_cast<unsigned char>(buf[read++]);
++      if (byte == '\\' && read < size - 1) {
++        const char decoded = decoded_escape[static_cast<unsigned char>(buf[read++])];
++        if (!decoded) break;
++        scratch[used++] = decoded;
++      } else if (!string_special_bytes[byte]) {
++        scratch[used++] = static_cast<char>(byte);
++      } else break;
++      if (read == size - 1) {
++        char* dst = static_cast<char*>(mr->allocate(used, alignof(char)));
++        copy_token_bytes(scratch, buf + start, prefix);
++        copy_token_bytes(dst, scratch, used);
++        out = {dst, used};
++        parser.i = size;
++        return true;
++      }
++    }
++  }
+   std::size_t saved = 0;
++  std::size_t span_start = 0, span_end = 0;
+   std::size_t end_quote = std::numeric_limits<std::size_t>::max();
+   {
+     std::size_t scan = first_escape;
+     while (scan < size) {
++      const auto begin = scan;
+       scan = detail::scan_string_special(buf, size, scan);
++      // Reuse a validated plain span in the decoding pass. A UTF-8 boundary
++      // is not an escape delimiter and cannot terminate the cached span.
++      if (scan - begin >= 32 && scan < size && (buf[scan] == '\\' || buf[scan] == '"')) { span_start = begin; span_end = scan; }
+       if (scan == size) break;
+       const unsigned char uc = static_cast<unsigned char>(buf[scan]);
+       if (uc >= 0x80) {
+@@ -4643,6 +4822,12 @@
+               saved += 6;
+             }
+           }
++          while (esc != 'u' && size - scan >= 8 && buf[scan] == '\\') {
++            char decoded[4];
++            if (!decode_four_escapes(buf + scan, decoded)) break;
++            scan += 8;
++            saved += 4;
++          }
+           if (scan == size || buf[scan] != '\\') break;
+           ++scan;
+         } while (true);
+@@ -4667,12 +4852,24 @@
+   std::size_t rpos = first_escape;
+   while (rpos < end_quote) {
+     if (buf[rpos] != '\\') {
+-      const auto* next = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
+-      const auto stop = next ? static_cast<std::size_t>(next - buf) : end_quote;
++      auto stop = span_end;
++      if (rpos != span_start) {
++        const auto* next = static_cast<const char*>(std::memchr(buf + rpos, '\\', end_quote - rpos));
++        stop = next ? static_cast<std::size_t>(next - buf) : end_quote;
++      }
+       std::memcpy(dst + wpos, buf + rpos, stop - rpos);
+       wpos += stop - rpos;
+       rpos = stop;
+       if (rpos == end_quote) break;
++    }
++    if (end_quote - rpos >= 8 && buf[rpos + 2] == '\\' && buf[rpos + 1] != 'u') {
++      char decoded[4];
++      if (decode_four_escapes(buf + rpos, decoded)) {
++        std::memcpy(dst + wpos, decoded, 4);
++        wpos += 4;
++        rpos += 8;
++        continue;
++      }
+     }
+     // The sizing pass established that this escape has its payload byte.
+     const char esc = buf[rpos + 1];
+@@ -4681,34 +4878,38 @@
+     if (simple) {
+       dst[wpos++] = simple;
+     } else if (esc == 'u') {
+-      std::uint32_t cp = 0;
+-      if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
+-        parser.set_error(e, error_code::invalid_unicode_escape, rpos);
+-        return false;
+-      }
+-      if (cp >= 0xD800u && cp <= 0xDBFFu) {
+-        if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
++      for (;;) {
++        std::uint32_t cp = 0;
++        if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
++          parser.set_error(e, error_code::invalid_unicode_escape, rpos);
++          return false;
++        }
++        if (cp >= 0xD800u && cp <= 0xDBFFu) {
++          if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
++            parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
++            return false;
++          }
++          rpos += 2;
++          std::uint32_t low = 0;
++          if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
++            parser.set_error(e, error_code::invalid_unicode_escape, rpos);
++            return false;
++          }
++          if (low < 0xDC00u || low > 0xDFFFu) {
++            parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
++            return false;
++          }
++          const std::uint32_t hi = cp - 0xD800u;
++          const std::uint32_t lo = low - 0xDC00u;
++          cp = 0x10000u + ((hi << 10) | lo);
++        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+           parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+           return false;
+         }
++        detail::write_utf8_insitu(dst, wpos, cp);
++        if (end_quote - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') break;
+         rpos += 2;
+-        std::uint32_t low = 0;
+-        if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
+-          parser.set_error(e, error_code::invalid_unicode_escape, rpos);
+-          return false;
+-        }
+-        if (low < 0xDC00u || low > 0xDFFFu) {
+-          parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+-          return false;
+-        }
+-        const std::uint32_t hi = cp - 0xD800u;
+-        const std::uint32_t lo = low - 0xDC00u;
+-        cp = 0x10000u + ((hi << 10) | lo);
+-      } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+-        parser.set_error(e, error_code::invalid_utf16_surrogate, rpos);
+-        return false;
+-      }
+-      detail::write_utf8_insitu(dst, wpos, cp);
++      }
+     } else {
+       parser.set_error(e, error_code::invalid_escape, rpos - 1);
+       return false;
+@@ -5119,6 +5320,10 @@
+         std::string_view text;
+         if (!parse_string(text, e)) return nullptr;
+         v = sv_value(text);
++      } else if (size - i >= 2 && depth < opt.max_depth &&
++                 ((buf[i] == '[' && buf[i + 1] == ']') || (buf[i] == '{' && buf[i + 1] == '}'))) {
++        v = buf[i] == '[' ? sv_value::make_array(mr) : sv_value::make_object(mr);
++        i += 2;
+       } else {
+         v = parse_value(depth, e);
+         if (e) return nullptr;
+@@ -6066,6 +6271,18 @@
+       line_scan_pos = rpos;
+     };
+     while (rpos < size) {
++      if (size - rpos >= 64 && !detail::string_special_bytes[static_cast<unsigned char>(buf[rpos])]) {
++        while (size - rpos >= 64) {
++          // Load the block before writing its possibly overlapping destination.
++          char block[64];
++          std::memcpy(block, buf + rpos, 64);
++          if (!detail::plain_string_block<64, true>(block)) break;
++          std::memcpy(buf + wpos, block, 64);
++          wpos += 64;
++          rpos += 64;
++        }
++        if (rpos == size) break;
++      }
+       const std::size_t stop = detail::scan_string_special(buf, size, rpos);
+       if (stop != rpos) {
+         std::memmove(buf + wpos, buf + rpos, stop - rpos);
+@@ -6097,40 +6314,53 @@
+             case 'r': buf[wpos++] = '\r'; break;
+             case 't': buf[wpos++] = '\t'; break;
+             case 'u': {
+-              std::uint32_t cp = 0;
+-              if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
+-                set_error(e, error_code::invalid_unicode_escape, rpos);
+-                return false;
+-              }
+-              if (cp >= 0xD800u && cp <= 0xDBFFu) {
+-                if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
++              for (;;) {
++                std::uint32_t cp = 0;
++                if (!detail::parse_u4_insitu(buf, size, rpos, cp)) {
++                  set_error(e, error_code::invalid_unicode_escape, rpos);
++                  return false;
++                }
++                if (cp >= 0xD800u && cp <= 0xDBFFu) {
++                  if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') {
++                    set_error(e, error_code::invalid_utf16_surrogate, rpos);
++                    return false;
++                  }
++                  rpos += 2;
++                  std::uint32_t low = 0;
++                  if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
++                    set_error(e, error_code::invalid_unicode_escape, rpos);
++                    return false;
++                  }
++                  if (low < 0xDC00u || low > 0xDFFFu) {
++                    set_error(e, error_code::invalid_utf16_surrogate, rpos);
++                    return false;
++                  }
++                  const std::uint32_t hi = cp - 0xD800u;
++                  const std::uint32_t lo = low - 0xDC00u;
++                  cp = 0x10000u + ((hi << 10) | lo);
++                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                   set_error(e, error_code::invalid_utf16_surrogate, rpos);
+                   return false;
+                 }
++                if (cp == 0x0Au) track_decoded_newline();
++                detail::write_utf8_insitu(buf, wpos, cp);
++                if (size - rpos < 2 || buf[rpos] != '\\' || buf[rpos + 1] != 'u') break;
+                 rpos += 2;
+-                std::uint32_t low = 0;
+-                if (!detail::parse_u4_insitu(buf, size, rpos, low)) {
+-                  set_error(e, error_code::invalid_unicode_escape, rpos);
+-                  return false;
+-                }
+-                if (low < 0xDC00u || low > 0xDFFFu) {
+-                  set_error(e, error_code::invalid_utf16_surrogate, rpos);
+-                  return false;
+-                }
+-                const std::uint32_t hi = cp - 0xD800u;
+-                const std::uint32_t lo = low - 0xDC00u;
+-                cp = 0x10000u + ((hi << 10) | lo);
+-              } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+-                set_error(e, error_code::invalid_utf16_surrogate, rpos);
+-                return false;
+               }
+-              if (cp == 0x0Au) track_decoded_newline();
+-              detail::write_utf8_insitu(buf, wpos, cp);
+               break;
+             }
+             default:
+               set_error(e, error_code::invalid_escape, rpos - 1);
+               return false;
++          }
++          while (esc != 'u' && size - rpos >= 8 && buf[rpos] == '\\') {
++            char decoded[4];
++            if (!detail::decode_four_escapes(buf + rpos, decoded)) break;
++            rpos += 8;
++            if (decoded[0] == '\n' || decoded[1] == '\n' || decoded[2] == '\n' || decoded[3] == '\n')
++              track_decoded_newline();
++            std::memcpy(buf + wpos, decoded, 4);
++            wpos += 4;
+           }
+           if (rpos == size || buf[rpos] != '\\') break;
+           ++rpos;
+@@ -6348,8 +6578,15 @@
+         return nullptr;
+ 
+       detail::skip_ws(buf, size, i);
+-      sv_value v = parse_value(depth, e);
+-      if (e) return nullptr;
++      sv_value v;
++      if (i < size && buf[i] == '"' && depth < opt.max_depth) {
++        std::string_view text;
++        if (!parse_string(text, e)) return nullptr;
++        v = sv_value(text);
++      } else {
++        v = parse_value(depth, e);
++        if (e) return nullptr;
++      }
+       if (out.u.o.size == out.u.o.cap) reserve(out.u.o.size + 1u);
+       new (&out.u.o.data[out.u.o.size]) sv_member{key, std::move(v)};
+       ++out.u.o.size;
+@@ -7572,7 +7809,8 @@
+       dump_number(out, x.u.num);
+       return true;
+     case sv_value::kind::string:
+-      detail::dump_escaped(out, x.as_string_view());
++      if constexpr (IncludeEmpty) detail::dump_escaped(out, x.as_string_view());
++      else detail::dump_quoted<false, true>(out, x.as_string_view());
+       return true;
+     default:
+       if constexpr (IncludeEmpty) {
+@@ -7674,13 +7912,54 @@
+   for (; i < n && data[i].is_string(); ++i) {
+     const auto text = data[i].as_string_view();
+     if (text.size() <= 16) break;
++    const auto first = find_first_escape(text);
++    if (first == 0 && short_escape_encodings[static_cast<unsigned char>(text[1])].size == 1) {
++      const auto& e = short_escape_encodings[static_cast<unsigned char>(text[0])];
++      // Fold the delimiter and leading escape into the same append.
++      char prefix[11] = {'"', ',', '"'};
++      std::memcpy(prefix + 3, &e, sizeof(e));
++      out.append(prefix + (i ? 0 : 2), (i ? 3 : 1) + e.size);
++      const auto rest = text.substr(1);
++      const auto plain = find_first_escape(rest);
++      out.append(rest.data(), plain);
++      if (plain < rest.size()) dump_escape_content(out, rest.substr(plain));
++      continue;
++    }
+     if (i) out.append("\",\"", 3);
+     else out.push_back('"');
+-    const auto first = find_first_escape(text);
+-    out.append(text.data(), first);
++    if (first) out.append(text.data(), first);
+     if (first != text.size()) dump_escape_content(out, text.substr(first));
+   }
+   if (i) out.push_back('"');
++  return i;
++}
++
++// Batch consecutive string members of a wide object. Stop before the first
++// escaped or large field so the ordinary writer can resume at its separator.
++inline std::uint32_t dump_plain_members(std::string& out, const sv_member* data, std::uint32_t size) {
++  char buffer[512];
++  char* cursor = buffer;
++  std::uint32_t i = 0;
++  for (; i < size && data[i].second.is_string(); ++i) {
++    const auto key = data[i].first;
++    const auto text = data[i].second.as_string_view();
++    if (key.size() > 32 || text.size() > 64 || needs_escaping(key) || needs_escaping(text)) break;
++    const auto needed = key.size() + text.size() + 6;
++    if (static_cast<std::size_t>(buffer + sizeof(buffer) - cursor) < needed) {
++      out.append(buffer, static_cast<std::size_t>(cursor - buffer));
++      cursor = buffer;
++    }
++    if (i) *cursor++ = ',';
++    *cursor++ = '"';
++    copy_token_bytes(cursor, key.data(), key.size());
++    cursor += key.size();
++    std::memcpy(cursor, "\":\"", 3);
++    cursor += 3;
++    copy_token_bytes(cursor, text.data(), text.size());
++    cursor += text.size();
++    *cursor++ = '"';
++  }
++  if (cursor != buffer) out.append(buffer, static_cast<std::size_t>(cursor - buffer));
+   return i;
+ }
+ 
+@@ -7702,7 +7981,9 @@
+         out.push_back('}');
+         return true;
+       }
+-      for (std::uint32_t i = 0; i < n; ++i) {
++      const auto first = root_object && n >= 16 && data[0].second.is_string()
++          ? dump_plain_members(out, data, n) : 0u;
++      for (std::uint32_t i = first; i < n; ++i) {
+         if (root_object) {
+           resume_index = i;
+           resume_mark = i ? out.size() : shallow_mark;
+@@ -8052,7 +8333,7 @@
+ inline std::string dump_string_or_container(const sv_value& v, bool pretty) {
+   if (v.is_string() && v.as_string_view().size() <= 16) {
+     if (v.as_string_view().empty()) return "\"\"";
+-    char quoted[2 + 16 * 6];
++    char quoted[4 + 16 * 6];
+     const auto size = write_short_quoted<false>(quoted, v.as_string_view());
+     return std::string(quoted, size);
+   }

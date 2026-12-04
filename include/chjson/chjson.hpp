@@ -205,17 +205,31 @@ struct error {
 
 namespace detail {
 
-inline void update_line_col(std::string_view s, std::size_t pos, std::size_t& line, std::size_t& col) {
-  line = 1;
-  col = 1;
-  for (std::size_t i = 0; i < pos && i < s.size(); ++i) {
-    if (s[i] == '\n') {
-      ++line;
-      col = 1;
-    } else {
-      ++col;
-    }
+// Reducing short blocks in byte lanes avoids widening every match to size_t.
+inline std::size_t count_byte(const char* data, std::size_t size, char needle) noexcept {
+  std::size_t count = 0;
+  while (size >= 64) {
+    unsigned char matches = 0;
+    for (unsigned i = 0; i < 64; ++i) matches += static_cast<unsigned char>(data[i] == needle);
+    count += matches;
+    data += 64;
+    size -= 64;
   }
+  for (std::size_t i = 0; i < size; ++i) count += data[i] == needle;
+  return count;
+}
+
+// Keep the block reduction out of successful token and container paths.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline void update_line_col(std::string_view s, std::size_t pos, std::size_t& line, std::size_t& col) {
+  const auto prefix = s.substr(0, pos);
+  const auto newlines = count_byte(prefix.data(), prefix.size(), '\n');
+  line = 1 + newlines;
+  col = newlines ? prefix.size() - prefix.rfind('\n') : prefix.size() + 1;
 }
 
 inline bool is_ws(char c) noexcept {
@@ -446,16 +460,17 @@ inline void skip_ws(std::string_view s, std::size_t& i) noexcept {
   skip_ws(s.data(), s.size(), i);
 }
 
+inline constexpr auto hex_digits = [] {
+  std::array<signed char, 256> digits{};
+  for (auto& d : digits) d = -1;
+  for (int i = 0; i < 10; ++i) digits['0' + i] = static_cast<signed char>(i);
+  for (int i = 0; i < 6; ++i)
+    digits['A' + i] = digits['a' + i] = static_cast<signed char>(10 + i);
+  return digits;
+}();
+
 inline int hex_val(char c) noexcept {
-  const unsigned char uc = static_cast<unsigned char>(c);
-  if (uc >= static_cast<unsigned char>('0') && uc <= static_cast<unsigned char>('9')) {
-    return static_cast<int>(uc - static_cast<unsigned char>('0'));
-  }
-  const unsigned char lc = static_cast<unsigned char>(uc | 0x20u); // ASCII to-lower
-  if (lc >= static_cast<unsigned char>('a') && lc <= static_cast<unsigned char>('f')) {
-    return 10 + static_cast<int>(lc - static_cast<unsigned char>('a'));
-  }
-  return -1;
+  return hex_digits[static_cast<unsigned char>(c)];
 }
 
 inline void append_utf8(std::string& out, std::uint32_t cp) {
@@ -514,7 +529,7 @@ inline bool consume_utf8(const char* data, std::size_t size, std::size_t& pos) n
   return true;
 }
 
-template<unsigned Width>
+template<unsigned Width, bool FullRange = false>
 inline std::size_t skip_utf8_groups(const char* data, std::size_t size, std::size_t pos) noexcept {
   constexpr unsigned scalars = 16;
   constexpr unsigned bytes = Width * scalars;
@@ -524,9 +539,11 @@ inline std::size_t skip_utf8_groups(const char* data, std::size_t size, std::siz
       const auto* p = reinterpret_cast<const unsigned char*>(data + pos + i * Width);
       if constexpr (Width == 2) {
         invalid |= static_cast<unsigned char>((p[0] < 0xC2) | (p[0] > 0xDF));
+      } else if constexpr (Width == 3 && FullRange) {
+        invalid |= static_cast<unsigned char>(((p[0] & 0xF0) != 0xE0) |
+            ((p[0] == 0xE0) & (p[1] < 0xA0)) | ((p[0] == 0xED) & (p[1] >= 0xA0)));
       } else if constexpr (Width == 3) {
-        // E0 and ED require an additional second-byte restriction.
-        // Leave those groups to the scalar validator.
+        // Other three-byte leads need only the ordinary continuation check.
         invalid |= static_cast<unsigned char>((p[0] < 0xE1) | (p[0] > 0xEF) | (p[0] == 0xED));
       } else {
         invalid |= static_cast<unsigned char>((p[0] < 0xF0) | (p[0] > 0xF4) |
@@ -548,9 +565,10 @@ inline bool consume_utf8_run(const char* data, std::size_t size, std::size_t& po
     const auto lead = static_cast<unsigned char>(data[pos]);
     if (lead >= 0xC2 && lead <= 0xDF && (static_cast<unsigned char>(data[pos + 2]) & 0xE0) == 0xC0)
       pos = skip_utf8_groups<2>(data, size, pos);
-    else if ((lead & 0xF0) == 0xE0 && (static_cast<unsigned char>(data[pos + 3]) & 0xF0) == 0xE0)
-      pos = skip_utf8_groups<3>(data, size, pos);
-    else if (lead >= 0xF0 && lead <= 0xF4 && (static_cast<unsigned char>(data[pos + 4]) & 0xF8) == 0xF0)
+    else if ((lead & 0xF0) == 0xE0 && (static_cast<unsigned char>(data[pos + 3]) & 0xF0) == 0xE0) {
+      if (lead == 0xED || lead == 0xE0) pos = skip_utf8_groups<3, true>(data, size, pos);
+      else pos = skip_utf8_groups<3>(data, size, pos);
+    } else if (lead >= 0xF0 && lead <= 0xF4 && (static_cast<unsigned char>(data[pos + 4]) & 0xF8) == 0xF0)
       pos = skip_utf8_groups<4>(data, size, pos);
   }
   while (pos < size) {
@@ -1293,6 +1311,10 @@ inline double strtod_c_locale(const char* text) {
   static const c_locale locale;
   if (!locale.value) throw std::bad_alloc();
   return _strtod_l(text, nullptr, locale.value);
+#elif defined(__APPLE__) && defined(LC_C_LOCALE)
+  // Darwin provides the immutable C locale directly. Sharing a newlocale()
+  // object among workers adds contention to concurrent decimal conversion.
+  return strtod_l(text, nullptr, LC_C_LOCALE);
 #elif defined(__unix__) || defined(__APPLE__)
   struct c_locale {
     locale_t value{newlocale(LC_NUMERIC_MASK, "C", nullptr)};
@@ -1308,6 +1330,25 @@ inline double strtod_c_locale(const char* text) {
   input >> result;
   return result;
 #endif
+}
+
+// Bounded overlapping words avoid a library memcpy call for short tokens.
+inline void copy_token_bytes(char* dst, const char* src, std::size_t length) noexcept {
+  if (length >= 4 && length <= 8) {
+    std::memcpy(dst, src, 4);
+    std::memcpy(dst + length - 4, src + length - 4, 4);
+  } else if (length >= 9 && length <= 16) {
+    std::memcpy(dst, src, 8);
+    std::memcpy(dst + length - 8, src + length - 8, 8);
+  } else if (length > 16 && length <= 32) {
+    std::memcpy(dst, src, 16);
+    std::memcpy(dst + length - 16, src + length - 16, 16);
+  } else if (length > 32) {
+    std::memcpy(dst, src, length);
+  } else if (length != 0) {
+    dst[0] = src[0];
+    if (length >= 2) std::memcpy(dst + length - 2, src + length - 2, 2);
+  }
 }
 
 inline double parse_double(const char* first, const char* last) {
@@ -1340,7 +1381,7 @@ inline double parse_double(const char* first, const char* last) {
   constexpr std::size_t kStackCap = 128;
   if (len < kStackCap) {
     char buf[kStackCap];
-    if (len != 0) std::memcpy(buf, first, len);
+    copy_token_bytes(buf, first, len);
     buf[len] = '\0';
     return strtod_c_locale(buf);
   }
@@ -1580,8 +1621,9 @@ inline bool parse_number_general(const char* buf, std::size_t size, std::size_t&
 // can skip the general scanner. Validate the suffix here too so a lazy
 // read-only parse never needs to scan the token again.
 inline constexpr std::size_t max_short_number_bytes = 18;
-enum class short_number_kind { invalid, integer, floating };
+enum class short_number_kind { invalid, integer, floating, inexact_fraction };
 
+template<bool WholeRoot = false, bool CheckFraction = false>
 #if defined(_MSC_VER)
 __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
@@ -1600,6 +1642,15 @@ short_number_kind parse_short_number(const char* buf, std::size_t size, std::siz
   if (acc == 0) {
     if (p < size && is_digit(buf[p])) return short_number_kind::invalid;
   } else {
+    if constexpr (WholeRoot) {
+      if (size - p >= 7) {
+        const auto word = swar_load(buf + p - 1);
+        if (!swar_is_non_digit_fast(word)) {
+          acc = static_cast<std::int64_t>(accumulate_eight_digits(word));
+          p += 7;
+        }
+      }
+    }
     while (p < size && is_digit(buf[p]))
       acc = acc * 10 + static_cast<unsigned>(buf[p++] - '0');
   }
@@ -1617,6 +1668,11 @@ short_number_kind parse_short_number(const char* buf, std::size_t size, std::siz
     if (buf[p] == '+' || buf[p] == '-') ++p;
     if (p == size || !is_digit(buf[p])) return short_number_kind::invalid;
     do { ++p; } while (p < size && is_digit(buf[p]));
+  } else if constexpr (CheckFraction) {
+    // Without an exponent, an exact binary fraction must cancel every
+    // factor of five in its denominator. Inspect the last digit already read.
+    if (kind == short_number_kind::floating && buf[p - 1] != '0' && buf[p - 1] != '5')
+      kind = short_number_kind::inexact_fraction;
   }
   out = neg ? -acc : acc;
   i = p;
@@ -2222,7 +2278,7 @@ inline std::size_t write_escape(char* dst, unsigned char byte, char esc) noexcep
 
 // Batch adjacent escapes into a bounded local buffer. Sparse strings still copy
 // their ordinary spans directly, while dense strings avoid one append per byte.
-inline void dump_escaped_tail(std::string& out, std::string_view s) {
+inline void dump_escape_content(std::string& out, std::string_view s) {
   const char* data = s.data();
   const std::size_t n = s.size();
   char escaped[256];
@@ -2247,41 +2303,66 @@ inline void dump_escaped_tail(std::string& out, std::string_view s) {
     ++i;
   }
   out.append(escaped, used);
-  out.push_back('"');
 }
 
-inline void dump_escaped(std::string& out, std::string_view s) {
+template<bool Key>
+inline std::size_t write_short_quoted(char* quoted, std::string_view s) noexcept {
+  std::size_t used = 1;
+  quoted[0] = '"';
+  for (char c : s) {
+    const auto uc = static_cast<unsigned char>(c);
+    const auto esc = encoded_escape[uc];
+    if (esc || uc < 0x20) {
+      used += write_escape(quoted + used, uc, esc);
+    } else {
+      quoted[used++] = c;
+    }
+  }
+  quoted[used++] = '"';
+  if constexpr (Key) quoted[used++] = ':';
+  return used;
+}
+
+template<bool Key>
+inline void dump_quoted(std::string& out, std::string_view s) {
   const char* data = s.data();
   const std::size_t n = s.size();
   // Quote short keys and values in one append, including any escapes.
   if (n <= 16) {
-    char quoted[2 + 16 * 6]; // A control byte can expand to six characters.
-    std::size_t used = 1;
-    quoted[0] = '"';
-    for (char c : s) {
-      const auto uc = static_cast<unsigned char>(c);
-      const auto esc = encoded_escape[uc];
-      if (esc || uc < 0x20) {
-        used += write_escape(quoted + used, uc, esc);
-      } else {
-        quoted[used++] = c;
-      }
-    }
-    quoted[used++] = '"';
+    char quoted[2 + 16 * 6 + Key]; // A control byte can expand to six characters.
+    const auto used = write_short_quoted<Key>(quoted, s);
     out.append(quoted, used);
     return;
   }
 
   const std::size_t first = find_first_escape(s);
+  if (first == n && n <= 32) {
+    char quoted[2 + 32 + Key];
+    quoted[0] = '"';
+    // The two in-bounds copies overlap for lengths between 17 and 31.
+    std::memcpy(quoted + 1, data, 16);
+    std::memcpy(quoted + 1 + n - 16, data + n - 16, 16);
+    quoted[n + 1] = '"';
+    if constexpr (Key) quoted[n + 2] = ':';
+    out.append(quoted, n + 2 + Key);
+    return;
+  }
   out.push_back('"');
   if (first == n) {
     out.append(data, n);
-    out.push_back('"');
+    if constexpr (Key) out.append("\":", 2);
+    else out.push_back('"');
     return;
   }
 
   if (first > 0) out.append(data, first);
-  dump_escaped_tail(out, s.substr(first));
+  dump_escape_content(out, s.substr(first));
+  if constexpr (Key) out.append("\":", 2);
+  else out.push_back('"');
+}
+
+inline void dump_escaped(std::string& out, std::string_view s) {
+  dump_quoted<false>(out, s);
 }
 
 inline constexpr auto digit_pairs = [] {
@@ -2402,6 +2483,16 @@ inline void dump_double(std::string& out, double d) {
 
 inline void dump_indent(std::string& out, int indent) {
   if (indent > 0) out.append(static_cast<std::size_t>(indent), ' ');
+}
+
+// Write the separator, newline and usual indentation with a single append.
+inline void dump_line(std::string& out, bool comma, int indent) {
+  static constexpr char prefix[] = ",\n                                ";
+  constexpr int spaces = sizeof(prefix) - 3;
+  const int width = (std::max)(0, (std::min)(indent, spaces));
+  const unsigned start = comma ? 0 : 1;
+  out.append(prefix + start, 2 - start + static_cast<unsigned>(width));
+  if (indent > spaces) dump_indent(out, indent - spaces);
 }
 
 inline thread_local bool in_pool_worker = false;
@@ -2583,8 +2674,7 @@ inline void dump_compact_iter(std::string& out, const value& root) {
         }
         if (f.idx > 0) out.push_back(',');
         const auto& kv = o[f.idx++];
-        dump_escaped(out, kv.first);
-        out.push_back(':');
+        dump_quoted<true>(out, kv.first);
         if (sp == cap) {
           const std::size_t new_cap = cap * 2;
           auto grown = internal_array<frame>(new_cap);
@@ -2624,30 +2714,24 @@ inline void dump_to_pretty(std::string& out, const value& v, int indent) {
     case value::kind::array: {
       const auto& a = v.as_array();
       out.push_back('[');
-      if (!a.empty()) out.push_back('\n');
       for (std::size_t idx = 0; idx < a.size(); ++idx) {
-        detail::dump_indent(out, indent + 2);
+        detail::dump_line(out, idx != 0, indent + 2);
         dump_to_pretty(out, a[idx], indent + 2);
-        if (idx + 1 != a.size()) out.push_back(',');
-        out.push_back('\n');
       }
-      if (!a.empty()) detail::dump_indent(out, indent);
+      if (!a.empty()) detail::dump_line(out, false, indent);
       out.push_back(']');
       return;
     }
     case value::kind::object: {
       const auto& o = v.as_object();
       out.push_back('{');
-      if (!o.empty()) out.push_back('\n');
       for (std::size_t idx = 0; idx < o.size(); ++idx) {
-        detail::dump_indent(out, indent + 2);
+        detail::dump_line(out, idx != 0, indent + 2);
         detail::dump_escaped(out, o[idx].first);
         out.append(": ", 2);
         dump_to_pretty(out, o[idx].second, indent + 2);
-        if (idx + 1 != o.size()) out.push_back(',');
-        out.push_back('\n');
       }
-      if (!o.empty()) detail::dump_indent(out, indent);
+      if (!o.empty()) detail::dump_line(out, false, indent);
       out.push_back('}');
       return;
     }
@@ -2779,8 +2863,7 @@ inline void dump_to(std::string& out, const value& v, bool pretty = false, int i
           }
           if (f.idx > 0) out.push_back(',');
           const auto& kv = o[f.idx++];
-          detail::dump_escaped(out, kv.first);
-          out.push_back(':');
+          detail::dump_quoted<true>(out, kv.first);
           // Inline scalars to avoid extra stack frames.
           const value& vv = kv.second;
           switch (vv.data_.index()) {
@@ -2944,7 +3027,31 @@ inline void parallel_for_chunks(std::size_t n, unsigned threads, Fn&& fn) {
 inline bool should_parallelize_container(std::size_t items, unsigned depth, const dump_mt_options& opt, unsigned threads) noexcept {
   if (threads <= 1) return false;
   if (depth >= opt.max_parallel_depth) return false;
-  return items >= opt.min_parallel_items;
+  return items != 0 && items >= opt.min_parallel_items;
+}
+
+// The workers have finished, so the final byte count is known exactly.
+inline void append_dump_chunks(std::string& out, const std::string* chunks, unsigned used,
+                               bool commas, char close, int indent = 0) {
+  const auto spaces = static_cast<std::size_t>((std::max)(0, indent));
+  const std::size_t suffix = 1 + spaces;
+  auto size = out.size();
+  auto add_size = [&](std::size_t n) {
+    if (n > out.max_size() - size) throw std::length_error("chjson: dump too large");
+    size += n;
+  };
+  add_size(suffix);
+  if (commas && used) add_size(used - 1);
+  for (unsigned i = 0; i < used; ++i) {
+    add_size(chunks[i].size());
+  }
+  if (size > out.capacity()) out.reserve(size);
+  for (unsigned i = 0; i < used; ++i) {
+    if (commas && i) out.push_back(',');
+    out.append(chunks[i]);
+  }
+  dump_indent(out, indent);
+  out.push_back(close);
 }
 
 inline void dump_array_pretty_mt(std::string& out, const value::array& a, int indent, unsigned depth, const dump_mt_options& opt, unsigned threads) {
@@ -2995,9 +3102,7 @@ inline void dump_array_pretty_mt(std::string& out, const value::array& a, int in
     for (unsigned t = 0; t < used; ++t) fut[t].get();
   }
 
-  for (unsigned t = 0; t < used; ++t) out.append(chunks[t]);
-  dump_indent(out, indent);
-  out.push_back(']');
+  detail::append_dump_chunks(out, chunks.get(), used, false, ']', indent);
 }
 
 inline void dump_object_pretty_mt(std::string& out, const value::object& o, int indent, unsigned depth, const dump_mt_options& opt, unsigned threads) {
@@ -3052,9 +3157,7 @@ inline void dump_object_pretty_mt(std::string& out, const value::object& o, int 
     for (unsigned t = 0; t < used; ++t) fut[t].get();
   }
 
-  for (unsigned t = 0; t < used; ++t) out.append(chunks[t]);
-  dump_indent(out, indent);
-  out.push_back('}');
+  detail::append_dump_chunks(out, chunks.get(), used, false, '}', indent);
 }
 
 } // namespace detail
@@ -3118,14 +3221,7 @@ inline void dump_to_mt(std::string& out, const value& v, dump_mt_options opt = {
         for (unsigned t = 0; t < used; ++t) fut[t].get();
 
         out.push_back('[');
-        bool first = true;
-        for (unsigned t = 0; t < used; ++t) {
-          if (chunks[t].empty()) continue;
-          if (!first) out.push_back(',');
-          out.append(chunks[t]);
-          first = false;
-        }
-        out.push_back(']');
+        detail::append_dump_chunks(out, chunks.get(), used, true, ']');
         return;
       }
     } else if (v.type() == value::kind::object) {
@@ -3146,8 +3242,7 @@ inline void dump_to_mt(std::string& out, const value& v, dump_mt_options opt = {
             std::string buf;
             for (std::size_t i = begin; i < end; ++i) {
               if (i != begin) buf.push_back(',');
-              detail::dump_escaped(buf, o[i].first);
-              buf.push_back(':');
+              detail::dump_quoted<true>(buf, o[i].first);
               dump_to(buf, o[i].second, /*pretty=*/false, 0);
             }
             chunks[t] = std::move(buf);
@@ -3157,14 +3252,7 @@ inline void dump_to_mt(std::string& out, const value& v, dump_mt_options opt = {
         for (unsigned t = 0; t < used; ++t) fut[t].get();
 
         out.push_back('{');
-        bool first = true;
-        for (unsigned t = 0; t < used; ++t) {
-          if (chunks[t].empty()) continue;
-          if (!first) out.push_back(',');
-          out.append(chunks[t]);
-          first = false;
-        }
-        out.push_back('}');
+        detail::append_dump_chunks(out, chunks.get(), used, true, '}');
         return;
       }
     }
@@ -3207,6 +3295,9 @@ inline std::string dump_mt(const value& v, dump_mt_options opt = {}) {
 // PMR arena + in-situ DOM
 // -----------------------------
 
+struct owning_view_parser;
+class document;
+
 namespace pmr {
 
 class arena_resource final : public std::pmr::memory_resource {
@@ -3241,16 +3332,18 @@ public:
   // Clear allocations but keep committed blocks for reuse.
   // This is the typical "bump allocator reset" operation.
   void clear() noexcept {
-    for (block* b = head_; b != nullptr; b = b->next) b->used = 0;
-    current_ = head_;
-
-    // Keep growth state consistent with already committed capacity.
-    if (tail_) {
-      const std::size_t doubled = tail_->size <= (k_max_block_size / 2) ? (tail_->size * 2) : k_max_block_size;
-      next_block_size_ = doubled < min_block_size() ? min_block_size() : doubled;
-    } else {
-      next_block_size_ = min_block_size();
+    if (!head_) {
+      // new_block_size() applies the configured minimum on the next allocation.
+      next_block_size_ = 0;
+      return;
     }
+    // Allocation advances monotonically. Reserved blocks after the current
+    // block are already unused, even if the previous document was much larger.
+    for (block* b = head_; b != current_; b = b->next) b->used = 0;
+    current_->used = 0;
+    current_ = head_;
+    const std::size_t doubled = tail_->size <= (k_max_block_size / 2) ? tail_->size * 2 : k_max_block_size;
+    next_block_size_ = (std::max)(min_block_size(), doubled);
   }
 
   // Reset to empty (frees all blocks).
@@ -3389,6 +3482,28 @@ private:
 
   static constexpr std::size_t k_default_initial_block_size = 1024u;
   static constexpr std::size_t k_max_block_size = 32u * 1024u * 1024u;
+
+  friend struct chjson::owning_view_parser;
+  friend class chjson::document;
+
+  std::pair<std::size_t, std::size_t> storage_usage() const noexcept {
+    // Accumulate capacity and used bytes together, in block-header order.
+    std::array<std::size_t, 2> sums{};
+    for (const auto* b = head_; b; b = b->next) {
+      const std::array<std::size_t, 2> counts{b->size, b->used};
+      for (unsigned i = 0; i < sums.size(); ++i) sums[i] += counts[i];
+    }
+    return {sums[1], sums[0]};
+  }
+
+  char* allocate_chars(std::size_t n) {
+    if (current_ && n <= current_->size - current_->used) {
+      auto* ptr = current_->data() + current_->used;
+      current_->used += n;
+      return reinterpret_cast<char*>(ptr);
+    }
+    return static_cast<char*>(allocate(n, alignof(char)));
+  }
 
   std::size_t min_block_size() const noexcept {
     return initial_block_size_ ? initial_block_size_ : k_default_initial_block_size;
@@ -4192,14 +4307,13 @@ public:
   void clear() noexcept {
     root_ = sv_value(nullptr);
     arena_.clear();
-    mt_parse_resources_.reset();
-    mt_parse_backing_.reset();
-    mt_parse_backing_size_ = 0;
+    release_parallel_storage();
   }
 
   // Release this document's storage immediately instead of retaining it for reuse.
   void reset() noexcept {
-    clear();
+    root_ = sv_value(nullptr);
+    release_parallel_storage();
     arena_.reset();
     std::string{}.swap(buffer_);
   }
@@ -4255,12 +4369,19 @@ public:
   const std::pmr::memory_resource* resource() const noexcept { return &arena_; }
 
   document_memory_usage memory_usage() const noexcept {
-    return {arena_.bytes_used(), arena_.bytes_committed(), buffer_.capacity(),
+    const auto [used, capacity] = arena_.storage_usage();
+    return {used, capacity, buffer_.capacity(),
             mt_parse_backing_size_, mt_parse_resources_ ?
                 sizeof(std::pmr::monotonic_buffer_resource) * mt_parse_resources_.get_deleter().count : 0};
   }
 
 private:
+  void release_parallel_storage() noexcept {
+    mt_parse_resources_.reset();
+    mt_parse_backing_.reset();
+    mt_parse_backing_size_ = 0;
+  }
+
   pmr::arena_resource arena_;
   std::string buffer_;
   sv_value root_;
@@ -4294,6 +4415,67 @@ struct document_parse_result {
 };
 
 namespace detail {
+// Fill already-reserved slots directly for a run of comma-separated integers.
+// Leave the first unsupported token untouched for the parser's normal policy.
+inline bool read_integer_prefix(sv_value& array, const char* buf, std::size_t size, std::size_t& pos) {
+  // Probe whole words on runs of long integers. A short token switches back
+  // to the scalar loop until another long token makes word loads worthwhile.
+  bool wide = size - pos >= 10 &&
+              !swar_is_non_digit_fast(swar_load(buf + pos + (buf[pos] == '-')));
+  auto index = array.u.a.size;
+  const auto cap = array.u.a.cap;
+  while (index < cap && size - pos >= 10) {
+    const bool neg = buf[pos] == '-';
+    const auto start = pos + static_cast<unsigned>(neg);
+    auto p = start;
+    const unsigned first = static_cast<unsigned>(buf[p++] - '0');
+    if (first > 9) break;
+    std::uint64_t magnitude = first;
+    if (first != 0) {
+      if (wide && !swar_is_non_digit_fast(swar_load(buf + start))) {
+        magnitude = accumulate_eight_digits(swar_load(buf + start));
+        p = start + 8;
+      } else {
+        wide = false;
+        for (unsigned k = 0; k < 7; ++k) {
+          const auto digit = static_cast<unsigned>(buf[p] - '0');
+          if (digit > 9) break;
+          magnitude = magnitude * 10 + digit;
+          ++p;
+        }
+      }
+      if (p - start == 8 && is_digit(buf[p])) {
+        wide = true;
+
+        if (size - p >= 8) {
+          const auto next = swar_load(buf + p);
+          if (!swar_is_non_digit_fast(next)) {
+            magnitude = magnitude * 100000000u + accumulate_eight_digits(next);
+            p += 8;
+          }
+        }
+        while (p < size && p - start < 19 && is_digit(buf[p]))
+          magnitude = magnitude * 10 + static_cast<unsigned>(buf[p++] - '0');
+        if (p == size) break;
+      }
+    }
+    constexpr auto max = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+    if (magnitude > max + static_cast<unsigned>(neg)) break;
+    const auto value = magnitude > max ? (std::numeric_limits<std::int64_t>::min)()
+        : neg ? -static_cast<std::int64_t>(magnitude) : static_cast<std::int64_t>(magnitude);
+    const char delimiter = buf[p];
+    if (delimiter != ',' && delimiter != ']') break;
+    new (array.u.a.data + index++) sv_value(sv_value::integer(value));
+    pos = p + 1;
+    if (delimiter == ']') {
+      array.u.a.size = index;
+      return true;
+    }
+  }
+  array.u.a.size = index;
+  return false;
+}
+
 template<class Parser>
 inline error finish_root(Parser& parser) {
   error err;
@@ -4301,6 +4483,52 @@ inline error finish_root(Parser& parser) {
   if (parser.opt.require_eof && parser.i != parser.size)
     parser.set_error(err, error_code::trailing_characters);
   return err;
+}
+
+// The grammar is already validated. A short coefficient with an exact decimal
+// scale can be converted without rounding, including under directed rounding
+// modes. Leave inexact fractions and large exponents to the configured backend.
+inline double parse_root_double(std::string_view token) {
+  static constexpr std::uint64_t powers_of_five[] = {
+      1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625};
+  if (std::numeric_limits<double>::radix != 2 || std::numeric_limits<double>::digits < 53 ||
+      token.size() > 15) return parse_double(token);
+  const bool negative = token.front() == '-';
+  std::size_t pos = static_cast<std::size_t>(negative);
+  std::uint64_t digits = 0;
+  while (pos < token.size() && is_digit(token[pos]))
+    digits = digits * 10 + static_cast<unsigned>(token[pos++] - '0');
+  int scale = 0;
+  if (pos < token.size() && token[pos] == '.') {
+    const auto start = ++pos;
+    while (pos < token.size() && is_digit(token[pos]))
+      digits = digits * 10 + static_cast<unsigned>(token[pos++] - '0');
+    scale = -static_cast<int>(pos - start);
+  }
+  if (pos < token.size()) {
+    ++pos; // exponent marker
+    const bool neg_exp = token[pos] == '-';
+    if (neg_exp || token[pos] == '+') ++pos;
+    if (token.size() - pos > 2) return parse_double(token);
+    int exponent = 0;
+    while (pos < token.size()) exponent = exponent * 10 + (token[pos++] - '0');
+    scale += neg_exp ? -exponent : exponent;
+  }
+  if (digits == 0) return negative ? -0.0 : 0.0;
+  if (scale < -10 || scale > 10) return parse_double(token);
+  if (scale < 0) {
+    const auto divisor = powers_of_five[-scale];
+    if (digits % divisor != 0) return parse_double(token);
+    digits /= divisor;
+  } else {
+    const auto factor = powers_of_five[scale];
+    if (digits > (std::uint64_t{1} << 53) / factor) return parse_double(token);
+    digits *= factor;
+  }
+  // Apply the remaining exact power of two after removing the factors of five.
+  const double value = scale < 0 ? static_cast<double>(digits) / (1u << -scale)
+                                 : static_cast<double>(digits) * (1u << scale);
+  return negative ? -value : value;
 }
 
 // A complete short numeric or literal root needs no container dispatch.
@@ -4351,11 +4579,14 @@ inline error parse_root(Parser& parser, sv_value& root, KeepSpan keep_span) {
         if (s.front() == '-' || is_digit(s.front())) {
           std::size_t end = 0;
           std::int64_t integer = 0;
-          const auto kind = parse_short_number(s.data(), s.size(), end, integer);
+          const auto kind = parse_short_number<true, !HasStrings>(s.data(), s.size(), end, integer);
           if (end != s.size() || kind == short_number_kind::invalid) break;
           if (kind == short_number_kind::integer) root = sv_value::integer(integer);
           else if constexpr (HasStrings) root = sv_value::number_token(keep_span(s));
-          else root = sv_value::number_token_with_double(keep_span(s), parse_double(s));
+          else {
+            const auto value = kind == short_number_kind::inexact_fraction ? parse_double(s) : parse_root_double(s);
+            root = sv_value::number_token_with_double(keep_span(s), value);
+          }
           parser.i = end;
           return err;
         }
@@ -4422,6 +4653,13 @@ inline bool decode_readonly_string(Parser& parser, std::pmr::memory_resource* mr
               return false;
             }
             scan += 4;
+            // Each complete Unicode escape saves at least three source bytes.
+            // The decoding pass below validates the digits and surrogate pairs.
+            while (size - scan >= 12 && buf[scan] == '\\' && buf[scan + 1] == 'u' &&
+                   buf[scan + 6] == '\\' && buf[scan + 7] == 'u') {
+              scan += 12;
+              saved += 6;
+            }
           }
           if (scan == size || buf[scan] != '\\') break;
           ++scan;
@@ -4757,6 +4995,7 @@ struct view_parser {
     // Fast path for number-only arrays (e.g. the numbers payload):
     // parse floats eagerly to avoid lazy conversion during sum.
     {
+      if (out.u.a.cap >= 32 && detail::read_integer_prefix(out, buf, size, i)) return out;
       detail::skip_ws(buf, size, i);
       if (i < size && is_num_start(buf[i])) {
         while (true) {
@@ -4988,11 +5227,10 @@ struct owning_view_parser {
   }
 
   std::string_view copy_span(const char* p, std::size_t n) {
-    if (n == 0) return std::string_view{};
-    auto* mr = doc->resource();
-    char* dst = static_cast<char*>(mr->allocate(n, alignof(char)));
-    std::memcpy(dst, p, n);
-    return std::string_view(dst, n);
+    if (n == 0) return {};
+    char* dst = doc->arena().allocate_chars(n);
+    detail::copy_token_bytes(dst, p, n);
+    return {dst, n};
   }
 
   sv_value parse_value(std::size_t depth, error& e) {
@@ -5156,6 +5394,7 @@ struct owning_view_parser {
     // Fast path for number-only arrays (e.g. the numbers payload):
     // Preserve tokens while eagerly parsing floats so Parse+sum avoids lazy conversion.
     {
+      if (out.u.a.cap >= 32 && detail::read_integer_prefix(out, buf, size, i)) return out;
       detail::skip_ws(buf, size, i);
       if (i < size && is_num_start(buf[i])) {
         while (true) {
@@ -5285,8 +5524,15 @@ struct owning_view_parser {
       }
 
       detail::skip_ws(buf, size, i);
-      sv_value v = parse_value(depth, e);
-      if (e) return nullptr;
+      sv_value v;
+      if (i < size && buf[i] == '"' && depth < opt.max_depth) {
+        std::string_view text;
+        if (!parse_string(text, e)) return nullptr;
+        v = sv_value(text);
+      } else {
+        v = parse_value(depth, e);
+        if (e) return nullptr;
+      }
       out.object_emplace_back(mr, key, std::move(v), arena);
 
       if (i >= size) {
@@ -5343,7 +5589,7 @@ struct no_string_parser {
     if (backing != nullptr) return;
     auto* mr = doc->resource();
     backing = static_cast<char*>(mr->allocate(size, alignof(char)));
-    if (size != 0) std::memcpy(backing, buf, size);
+    detail::copy_token_bytes(backing, buf, size);
   }
 
   std::string_view number_token_view(std::size_t start, std::size_t len) {
@@ -5485,6 +5731,7 @@ struct no_string_parser {
     // avoid calling parse_value() per element when the array contains only numbers.
     // If we encounter a non-number element, fall back to the generic loop.
     {
+      if (out.u.a.cap >= 32 && detail::read_integer_prefix(out, buf, size, i)) return out;
       detail::skip_ws(buf, size, i);
       if (i < size && is_num_start(buf[i])) {
         while (true) {
@@ -5986,6 +6233,7 @@ struct insitu_parser {
     // Fast path for number-only arrays (e.g. the numbers payload):
     // parse floats eagerly to avoid lazy conversion during sum.
     {
+      if (out.u.a.cap >= 32 && detail::read_integer_prefix(out, buf, size, i)) return out;
       detail::skip_ws(buf, size, i);
       if (i < size && is_num_start(buf[i])) {
         while (true) {
@@ -6192,10 +6440,25 @@ inline document_parse_result parse(std::string_view json, parse_options opt = {}
 // It does not change single-document parsing semantics.
 inline void parse_many_into(document_parse_result* out, const std::string_view* inputs, std::size_t count, parse_many_options options = {}) {
   if (!out || !inputs || count == 0) return;
-  detail::parallel_for_chunks(count, detail::effective_threads(options.max_threads),
-    [&](std::size_t begin, std::size_t end) {
-      for (std::size_t i = begin; i < end; ++i) out[i] = parse(inputs[i], options.opt);
-    });
+  auto parse_range = [&](std::size_t begin, std::size_t end) {
+    for (std::size_t i = begin; i < end; ++i) out[i] = parse(inputs[i], options.opt);
+  };
+  // Very small batches can finish on the caller before a worker would start.
+  // Bound both the amount of parsing and the work spent making this decision.
+  if (count == 1) {
+    parse_range(0, 1);
+    return;
+  }
+  if (count <= 128) {
+    std::size_t budget = 1024;
+    std::size_t i = 0;
+    for (; i < count && inputs[i].size() <= budget; ++i) budget -= inputs[i].size();
+    if (i == count) {
+      parse_range(0, count);
+      return;
+    }
+  }
+  detail::parallel_for_chunks(count, detail::effective_threads(options.max_threads), parse_range);
 }
 
 // -----------------------------
@@ -6234,6 +6497,81 @@ inline document parse_owning_view_or_throw(std::string_view json, parse_options 
 // -----------------------------
 // Primary DOM parse API (owning document)
 // -----------------------------
+
+namespace detail {
+
+// Each range excludes its separating comma. Count first so workers can place
+// values directly in disjoint final slots, preserving order without a merge.
+inline bool parse_numeric_range(std::string_view src, std::size_t pos, std::size_t end,
+                                sv_value* dst, std::size_t count) {
+  for (std::size_t j = 0; j < count; ++j) {
+    skip_ws(src.data(), end, pos);
+    if (pos == end) return false;
+    number_value num;
+    const std::size_t start = pos;
+    if (!parse_number(src.data(), end, pos, num, /*parse_fp=*/true)) return false;
+    new (dst + j) sv_value(num.is_int ? sv_value::integer(num.i)
+        : sv_value::number_token_with_double(src.substr(start, pos - start), num.d));
+    skip_ws(src.data(), end, pos);
+    if (pos == end) return j + 1 == count;
+    if (src[pos++] != ',') return false;
+  }
+  return false;
+}
+
+inline bool parse_backed_numeric_array(document& doc, std::string_view src, std::size_t first,
+                                       std::size_t close, unsigned threads) {
+  struct chunk {
+    std::size_t begin, end, offset, count;
+    bool valid;
+  };
+  chunk single;
+  internal_array<chunk> storage(threads > 1 ? threads : 0);
+  chunk* chunks = threads > 1 ? storage.get() : &single;
+  const std::size_t width = (close - first) / threads;
+  unsigned used = 0;
+  std::size_t begin = first;
+  std::size_t total = 0;
+  for (unsigned t = 1; t <= threads; ++t) {
+    const auto target = first + width * t;
+    if (t < threads && target < begin) continue; // A long token crossed several splits.
+    std::size_t end = close;
+    if (t < threads) {
+      const auto comma = src.find(',', target);
+      if (comma < close) end = comma;
+    }
+    const auto count = 1 + count_byte(src.data() + begin, end - begin, ',');
+    if (count > (std::numeric_limits<std::uint32_t>::max)() - total) throw std::bad_alloc();
+    chunks[used++] = {begin, end, total, count, false};
+    total += count;
+    if (end == close) break;
+    begin = end + 1;
+  }
+
+  auto root = sv_value::make_array(doc.resource());
+  root.array_reserve(doc.resource(), static_cast<std::uint32_t>(total));
+  auto parse_chunk = [&](unsigned t) {
+    auto& c = chunks[t];
+    c.valid = parse_numeric_range(src, c.begin, c.end, root.u.a.data + c.offset, c.count);
+  };
+  if (used == 1) {
+    parse_chunk(0);
+  } else {
+    // Per-call workers inherit the caller's floating-point environment and
+    // release their resources when the parse finishes. Join before fallback.
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(used);
+    for (unsigned t = 0; t < used; ++t)
+      tasks.emplace_back(std::async(std::launch::async, parse_chunk, t));
+    for (auto& task : tasks) task.get();
+  }
+  for (unsigned t = 0; t < used; ++t) if (!chunks[t].valid) return false;
+  root.u.a.size = static_cast<std::uint32_t>(total);
+  doc.root() = root;
+  return true;
+}
+
+} // namespace detail
 
 // Parses JSON into an owning `document` (arena-backed DOM) and returns it.
 // This replaces the old `value`-tree parse as the default for high throughput.
@@ -6326,9 +6664,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         r.doc.root() = sv_value(nullptr);
         r.doc.arena().clear();
         r.doc.buffer_.assign(json.data(), json.size());
-        char* dst = r.doc.buffer_.data();
-
-        const std::string_view src(dst, json.size());
+        const std::string_view src = r.doc.buffer();
         auto set_err_abs = [&](error_code code, std::size_t abs_off) {
           r.err.code = code;
           r.err.offset = abs_off;
@@ -6374,260 +6710,24 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
           return r;
         }
 
-        auto is_num_start = [](char c) noexcept { return c == '-' || (c >= '0' && c <= '9'); };
-
-        // Quick check: if the first non-ws element is not a number, bail to normal parser.
-        std::size_t probe = inner_begin;
-        detail::skip_ws(src, probe);
-        if (probe < close_pos && is_num_start(src[probe])) {
-          const bool do_parallel = (threads > 1) && (json.size() >= (32u * 1024u * 1024u));
-
-          if (do_parallel) {
-            // Parallel plan: split [inner_begin, close_pos) by commas.
-            const unsigned used = threads;
-            struct chunk {
-              std::size_t b{0};
-              std::size_t e{0};
-              std::size_t count{0};
-            };
-            std::vector<chunk> chunks(used);
-            const std::size_t inner_len = close_pos - inner_begin;
-
-            auto fix_begin = [&](std::size_t b, std::size_t e) -> std::size_t {
-              if (b <= inner_begin) return inner_begin;
-              // Move forward to after next comma.
-              for (std::size_t k = b; k < e; ++k) {
-                if (src[k] == ',') return k + 1;
-              }
-              return e;
-            };
-            auto fix_end = [&](std::size_t b, std::size_t e) -> std::size_t {
-              if (e >= close_pos) return close_pos;
-              // Move backward to before previous comma.
-              std::size_t k = e;
-              while (k > b) {
-                if (src[k - 1] == ',') return k - 1;
-                --k;
-              }
-              return b;
-            };
-
-            for (unsigned t = 0; t < used; ++t) {
-              const std::size_t raw_b = inner_begin + (inner_len * static_cast<std::size_t>(t)) / used;
-              const std::size_t raw_e = inner_begin + (inner_len * static_cast<std::size_t>(t + 1)) / used;
-              std::size_t b = raw_b;
-              std::size_t e = raw_e;
-              if (t != 0) b = fix_begin(b, close_pos);
-              if (t + 1 != used) e = fix_end(b, e);
-              if (e > close_pos) e = close_pos;
-              if (b > e) b = e;
-              chunks[t].b = b;
-              chunks[t].e = e;
-            }
-
-            // Count commas in each chunk to get element counts.
-            for (unsigned t = 0; t < used; ++t) {
-              const std::size_t b = chunks[t].b;
-              const std::size_t e = chunks[t].e;
-              if (b >= e) {
-                chunks[t].count = 0;
-                continue;
-              }
-              // If chunk is only whitespace, count=0.
-              std::size_t p2 = b;
-              detail::skip_ws(src, p2);
-              if (p2 >= e) {
-                chunks[t].count = 0;
-                continue;
-              }
-              std::size_t c = 1;
-              for (std::size_t k = p2; k < e; ++k) {
-                if (src[k] == ',') ++c;
-              }
-              chunks[t].count = c;
-            }
-
-            std::vector<std::size_t> prefix(used + 1, 0);
-            for (unsigned t = 0; t < used; ++t) prefix[t + 1] = prefix[t] + chunks[t].count;
-            const std::size_t total = prefix[used];
-            if (total == 0) {
-              sv_value root = sv_value::make_array(r.doc.resource());
-              r.doc.root() = root;
-              r.err = {};
-              return r;
-            }
-
-            // Allocate root storage once.
-            sv_value root = sv_value::make_array(r.doc.resource());
-            root.array_reserve(r.doc.resource(), static_cast<std::uint32_t>(total));
-            root.u.a.size = static_cast<std::uint32_t>(total);
-            r.doc.root() = root;
-            sv_value* out = r.doc.root().u.a.data;
-
-            // Parse in parallel.
-            std::vector<std::future<error>> fut(used);
-            for (unsigned t = 0; t < used; ++t) {
-              fut[t] = std::async(std::launch::async, [&, t]() -> error {
-                const std::size_t b0 = chunks[t].b;
-                const std::size_t e0 = chunks[t].e;
-                if (chunks[t].count == 0 || b0 >= e0) return {};
-                std::size_t pos = b0;
-                std::size_t out_i = prefix[t];
-                while (pos < e0) {
-                  detail::skip_ws(src, pos);
-                  if (pos >= e0) break;
-                  if (!is_num_start(src[pos])) {
-                    error e;
-                    e.code = error_code::invalid_number;
-                    e.offset = pos;
-                    detail::update_line_col(src, e.offset, e.line, e.column);
-                    return e;
-                  }
-                  detail::number_value num;
-                  const std::size_t start = pos;
-                  if (!detail::parse_number(dst, src.size(), pos, num, /*parse_fp=*/true)) {
-                    error e;
-                    e.code = error_code::invalid_number;
-                    e.offset = start;
-                    detail::update_line_col(src, e.offset, e.line, e.column);
-                    return e;
-                  }
-                  if (out_i >= total) {
-                    error e;
-                    e.code = error_code::invalid_value;
-                    e.offset = start;
-                    detail::update_line_col(src, e.offset, e.line, e.column);
-                    return e;
-                  }
-                  if (num.is_int) {
-                    out[out_i++] = sv_value::integer(num.i);
-                  } else {
-                    // Keep token view into backing buffer for round-trip dump.
-                    out[out_i++] = sv_value::number_token_with_double(std::string_view(dst + start, pos - start), num.d);
-                  }
-
-                  detail::skip_ws(src, pos);
-                  if (pos >= e0) break;
-                  if (src[pos] != ',') {
-                    error e;
-                    e.code = error_code::expected_comma_or_end;
-                    e.offset = pos;
-                    detail::update_line_col(src, e.offset, e.line, e.column);
-                    return e;
-                  }
-                  ++pos;
-                }
-                return {};
-              });
-            }
-
-            // Join + pick first error.
-            for (unsigned t = 0; t < used; ++t) {
-              const error e = fut[t].get();
-              if (e) {
-                r.err = e;
-                // Fall back to normal parse for correctness.
-                r.doc.root() = sv_value(nullptr);
-                r.doc.arena().clear();
-                r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), /*no_strings=*/false));
-                insitu_parser p;
-                p.opt = opt;
-                r.err = p.run_inplace(r.doc);
-                return r;
-              }
-            }
-
-            r.err = {};
-            return r;
-          }
-
-          // Single-thread numbers-only array fast path (moderate-size inputs).
-          {
-            std::size_t total = 0;
-            {
-              std::size_t p2 = inner_begin;
-              detail::skip_ws(src, p2);
-              if (p2 < close_pos) {
-                total = 1;
-                for (std::size_t k = p2; k < close_pos; ++k) {
-                  if (src[k] == ',') ++total;
-                }
-              }
-            }
-
-            if (total == 0) {
-              sv_value root = sv_value::make_array(r.doc.resource());
-              r.doc.root() = root;
-              r.err = {};
-              return r;
-            }
-
-            sv_value root = sv_value::make_array(r.doc.resource());
-            root.array_reserve(r.doc.resource(), static_cast<std::uint32_t>(total));
-            root.u.a.size = static_cast<std::uint32_t>(total);
-            r.doc.root() = root;
-            sv_value* out = r.doc.root().u.a.data;
-
-            std::size_t pos = inner_begin;
-            std::size_t out_i = 0;
-            while (pos < close_pos) {
-              detail::skip_ws(src, pos);
-              if (pos >= close_pos) break;
-              if (!is_num_start(src[pos])) {
-                // Not a pure numbers-only array; fall back.
-                break;
-              }
-              detail::number_value num;
-              const std::size_t start = pos;
-              if (!detail::parse_number(dst, src.size(), pos, num, /*parse_fp=*/true)) {
-                break;
-              }
-              if (out_i >= total) {
-                break;
-              }
-              if (num.is_int) {
-                out[out_i++] = sv_value::integer(num.i);
-              } else {
-                out[out_i++] = sv_value::number_token_with_double(std::string_view(dst + start, pos - start), num.d);
-              }
-              detail::skip_ws(src, pos);
-              if (pos >= close_pos) break;
-              if (src[pos] != ',') {
-                // Not a pure numbers-only array; fall back.
-                break;
-              }
-              ++pos;
-            }
-
-            if (out_i == total) {
-              r.err = {};
-              return r;
-            }
-
-            // Fall back to normal parse for correctness.
-            r.doc.root() = sv_value(nullptr);
-            r.doc.arena().clear();
-            r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), /*no_strings=*/false));
-            insitu_parser p;
-            p.opt = opt;
-            r.err = p.run_inplace(r.doc);
-            return r;
-          }
+        if (src[inner_begin] == '-' || detail::is_digit(src[inner_begin])) {
+          const unsigned workers = json.size() >= 32u * 1024u * 1024u ? threads : 1u;
+          if (detail::parse_backed_numeric_array(r.doc, src, inner_begin, close_pos, workers)) return r;
         }
+
+        // A mixed or malformed array uses the ordinary parser and its diagnostics.
+        r.doc.arena().clear();
+        r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), false));
+        insitu_parser parser;
+        parser.opt = opt;
+        r.err = parser.run_inplace(r.doc);
+        return r;
       }
     }
 
-    // Backing-buffer single-thread fallback (covers moderate-size float-heavy inputs).
-    r.doc.reserve_buffer(json.size());
-    r.doc.root() = sv_value(nullptr);
-    r.doc.arena().clear();
-    r.doc.buffer_.assign(json.data(), json.size());
-    r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), /*no_strings=*/false));
-    {
-      insitu_parser p;
-      p.opt = opt;
-      r.err = p.run_inplace(r.doc);
-    }
+    // Other roots still need a stable backing for their numeric tokens.
+    r.doc.arena().reserve_bytes(estimate_arena_reserve(json.size(), false));
+    r.err = parse_in_situ_into(r.doc, json, opt);
     return r;
   }
 
@@ -6691,6 +6791,15 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         bool closed = false;
         std::size_t close_pos = std::numeric_limits<std::size_t>::max();
         bool mt_abort = false;
+        // Every nested container starts with at most four slots. Each comma
+        // can add one more element. Track maxima to bound the worker slices.
+        std::size_t slots = 0, max_slots = 0, max_span = 0;
+        auto record_span = [&](std::size_t begin, std::size_t end) {
+          spans.emplace_back(begin, end);
+          max_span = (std::max)(max_span, end - begin);
+          max_slots = (std::max)(max_slots, slots);
+          slots = 0;
+        };
 
         std::size_t pos = first;
         while (pos < nbytes && !closed && !mt_abort) {
@@ -6700,12 +6809,20 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
             const char* p = in + pos;
             const char* endp = in + nbytes;
             while (true) {
-              const void* qv = std::memchr(p, '"', static_cast<std::size_t>(endp - p));
-              if (qv == nullptr) {
+              const char* q = nullptr;
+#if CHJSON_PARSE_MT_SCAN_WORD
+              if (endp - p >= 8) {
+                const auto quotes = detail::swar_eq_fast(detail::swar_load(p), '"');
+                if (quotes) q = p + detail::swar_first_byte(quotes);
+              }
+#endif
+              if (!q) {
+                q = static_cast<const char*>(std::memchr(p, '"', static_cast<std::size_t>(endp - p)));
+              }
+              if (!q) {
                 set_err_abs(error_code::unexpected_eof, nbytes);
                 return r;
               }
-              const char* q = static_cast<const char*>(qv);
               const std::size_t qpos = static_cast<std::size_t>(q - in);
 
               // Count consecutive backslashes immediately preceding the quote.
@@ -6757,6 +6874,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
               }
 
               if (c == '[' || c == '{') {
+                ++slots;
                 ++depth;
                 continue;
               }
@@ -6770,7 +6888,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                     set_err_abs(top == '[' ? error_code::invalid_value : error_code::expected_key_string, b);
                     return r;
                   }
-                  spans.emplace_back(b, e);
+                  record_span(b, e);
                   close_pos = i2;
                   closed = true;
                   pos = i2 + 1;
@@ -6779,6 +6897,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                 continue;
               }
 
+              if (c == ',' && depth > 1) ++slots;
               if (c == ',' && depth == 1) {
                 std::size_t b = cur;
                 std::size_t e = i2;
@@ -6787,7 +6906,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                   set_err_abs(top == '[' ? error_code::invalid_value : error_code::expected_key_string, b);
                   return r;
                 }
-                spans.emplace_back(b, e);
+                record_span(b, e);
                 if (spans.size() > max_spans_for_avg) {
                   // MT thresholds are now impossible (avg_span would be < min_avg).
                   // Stop scanning early and fall back to single-thread parse.
@@ -6817,6 +6936,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
           }
 
           if (c == '[' || c == '{') {
+            ++slots;
             ++depth;
             ++pos;
             continue;
@@ -6831,7 +6951,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                 set_err_abs(top == '[' ? error_code::invalid_value : error_code::expected_key_string, b);
                 return r;
               }
-              spans.emplace_back(b, e);
+              record_span(b, e);
               close_pos = pos;
               closed = true;
             }
@@ -6839,6 +6959,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
             continue;
           }
 
+          if (c == ',' && depth > 1) ++slots;
           if (c == ',' && depth == 1) {
             std::size_t b = cur;
             std::size_t e = pos;
@@ -6847,7 +6968,7 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
               set_err_abs(top == '[' ? error_code::invalid_value : error_code::expected_key_string, b);
               return r;
             }
-            spans.emplace_back(b, e);
+            record_span(b, e);
             if (spans.size() > max_spans_for_avg) {
               mt_abort = true;
               ++pos;
@@ -6888,7 +7009,8 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
         const std::size_t spans_count = spans.size();
         const std::size_t total_bytes = src.size();
         const std::size_t avg_span = (spans_count == 0) ? 0 : (total_bytes / spans_count);
-        if (spans_count >= static_cast<std::size_t>(CHJSON_PARSE_MT_MIN_SPANS) &&
+        if (spans_count != 0 && spans_count <= (std::numeric_limits<std::uint32_t>::max)() &&
+            spans_count >= static_cast<std::size_t>(CHJSON_PARSE_MT_MIN_SPANS) &&
             avg_span >= static_cast<std::size_t>(CHJSON_PARSE_MT_MIN_AVG_SPAN_BYTES)) {
         unsigned used = threads;
         if (used > static_cast<unsigned>(spans_count)) used = static_cast<unsigned>(spans_count);
@@ -6905,7 +7027,24 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
           const std::size_t align = alignof(std::max_align_t);
           // Round down so alignment padding cannot push a capped allocation
           // beyond CHJSON_TLS_PARSE_MT_BACKING_MAX and defeat reuse every time.
-          const std::size_t slice = (std::max)(align, (per / align) * align);
+          std::size_t slice = (std::max)(align, (per / align) * align);
+          // The sum of all geometric capacities for a container is bounded
+          // by five slots per element (growth changes from 2x to 1.5x).
+          // Six member-sized slots also cover alignment between allocations.
+          // Decoded strings occupy at most the original span byte count.
+          constexpr auto bytes_per_slot = 6 * sizeof(sv_member);
+          const auto items = 1 + (spans_count - 1) / used;
+          const auto budget_per_item = slice / items;
+          if (attempt == 0 && max_span <= budget_per_item &&
+              max_slots <= (budget_per_item - max_span) / bytes_per_slot) {
+            const auto bound = items * (max_span + max_slots * bytes_per_slot);
+            // Large slices on a coarser boundary touch fewer partial pages.
+            // The original per-worker budget still caps the rounded size.
+            constexpr std::size_t granularity = 16u * 1024u;
+            const auto quantum = bound >= 4 * granularity ? (std::max)(align, granularity) : align;
+            const auto padding = (quantum - bound % quantum) % quantum;
+            slice = (std::max)(align, bound + (std::min)(padding, slice - bound));
+          }
           const std::size_t backing = slice * static_cast<std::size_t>(used);
 
           // Reuse MT backing/resources if possible to avoid per-parse allocations.
@@ -7193,12 +7332,12 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
 
         detail::internal_array<error> errs(used);
         detail::internal_array<std::size_t> err_abs(used);
-        detail::internal_array<unsigned char> built(spans_count);
+        static_assert(std::is_trivially_destructible_v<sv_value> &&
+                      std::is_trivially_destructible_v<sv_member>);
         for (unsigned t = 0; t < used; ++t) {
           errs[t] = {};
           err_abs[t] = std::numeric_limits<std::size_t>::max();
         }
-        std::memset(built.get(), 0, spans_count);
 
         const std::size_t n = spans.size();
         const std::size_t base = n / used;
@@ -7242,7 +7381,6 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                   }
                   // Write into preallocated root storage.
                   new (array_out + idx) sv_value(std::move(v));
-                  built[idx] = 1;
                 } else {
                   // member: parse key ':' value
                   if (p.i >= p.size || p.buf[p.i] != '"') {
@@ -7297,7 +7435,6 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
                     return;
                   }
                   new (object_out + idx) sv_member{key, std::move(v)};
-                  built[idx] = 1;
                 }
               }
             } catch (const std::bad_alloc&) {
@@ -7327,19 +7464,10 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
           }
         }
         if (best_off != std::numeric_limits<std::size_t>::max()) {
-          // Clean up constructed root slots so retries/fallback don't overwrite live objects.
-          if (top == '[') {
-            for (std::size_t idx = 0; idx < spans_count; ++idx) {
-              if (built[idx]) (array_out + idx)->~sv_value();
-            }
-          } else {
-            for (std::size_t idx = 0; idx < spans_count; ++idx) {
-              if (built[idx]) (object_out + idx)->~sv_member();
-            }
-          }
-
           if (best_err.code == error_code::out_of_memory && attempt + 1 < k_max_mt_retries) {
-            // Retry with larger per-thread slices.
+            // No partially built slot owns resources; all workers are joined.
+            r.doc.root() = sv_value(nullptr);
+            r.doc.arena().clear();
             continue;
           }
           if (best_err.code == error_code::out_of_memory) {
@@ -7388,12 +7516,26 @@ inline document_parse_result parse_large(std::string_view json, parse_options op
   return result;
 }
 
+namespace detail {
+// Tiny inputs fit in two bounded, possibly overlapping word loads.
+inline bool contains_quote(std::string_view text) noexcept {
+  if (text.size() > 16) return std::memchr(text.data(), '"', text.size()) != nullptr;
+  if (text.size() >= 8) {
+    const auto first = swar_load(text.data());
+    const auto last = swar_load(text.data() + text.size() - 8);
+    return (swar_eq_fast(first, '"') | swar_eq_fast(last, '"')) != 0;
+  }
+  for (char byte : text) if (byte == '"') return true;
+  return false;
+}
+} // namespace detail
+
 // Keep common tiny-document parsing outside the large MT dispatch function.
 inline document_parse_result parse(std::string_view json, parse_options opt) try {
   if (json.size() >= 1024u) return parse_large(json, opt);
   document_parse_result result;
   if (CHJSON_PARSE_DOM_NO_STRING_FASTPATH && !json.empty() &&
-      std::memchr(json.data(), '"', json.size()) == nullptr) {
+      !detail::contains_quote(json)) {
     no_string_parser parser;
     parser.opt = opt;
     result.err = parser.run_inplace(result.doc, json);
@@ -7434,6 +7576,7 @@ inline void dump_number(std::string& out, const sv_number_value& n) {
   detail::dump_double(out, n.double_value());
 }
 
+template<bool IncludeEmpty = false>
 inline bool dump_scalar(std::string& out, const sv_value& x) {
   switch (x.type()) {
     case sv_value::kind::null:
@@ -7450,8 +7593,113 @@ inline bool dump_scalar(std::string& out, const sv_value& x) {
       detail::dump_escaped(out, x.as_string_view());
       return true;
     default:
+      if constexpr (IncludeEmpty) {
+        if (x.is_array() && x.u.a.size == 0) { out.append("[]", 2); return true; }
+        if (x.is_object() && x.u.o.size == 0) { out.append("{}", 2); return true; }
+      }
       return false;
   }
+}
+
+// Write the leading one to four decimal digits, without zero padding.
+inline char* write_leading_digits(char* dst, unsigned value) noexcept {
+  if (value < 100) {
+    if (value < 10) {
+      *dst++ = static_cast<char>('0' + value);
+      return dst;
+    }
+    std::memcpy(dst, digit_pairs.data() + 2 * value, 2);
+    return dst + 2;
+  }
+  const auto high = value / 100;
+  if (high < 10) *dst++ = static_cast<char>('0' + high);
+  else {
+    std::memcpy(dst, digit_pairs.data() + 2 * high, 2);
+    dst += 2;
+  }
+  std::memcpy(dst, digit_pairs.data() + 2 * (value % 100), 2);
+  return dst + 2;
+}
+
+inline void write_four_digits(char* dst, unsigned n) noexcept {
+  std::memcpy(dst, digit_pairs.data() + 2 * (n / 100), 2);
+  std::memcpy(dst + 2, digit_pairs.data() + 2 * (n % 100), 2);
+}
+
+inline char* write_short_unsigned(char* dst, unsigned n) noexcept {
+  if (n < 10000) return write_leading_digits(dst, n);
+  dst = write_leading_digits(dst, n / 10000);
+  write_four_digits(dst, n % 10000);
+  return dst + 4;
+}
+
+inline void write_eight_digits(char* dst, unsigned n) noexcept {
+  write_four_digits(dst, n / 10000);
+  write_four_digits(dst + 4, n % 10000);
+}
+
+// The caller provides 20 bytes, including room for the sign of INT64_MIN.
+inline char* write_array_integer(char* dst, std::int64_t value) noexcept {
+  auto n = static_cast<std::uint64_t>(value);
+  if (value < 0) {
+    *dst++ = '-';
+    n = 0 - n;
+  }
+  constexpr std::uint64_t group = 100000000;
+  if (n < group) return write_short_unsigned(dst, static_cast<unsigned>(n));
+  const auto high = n / group;
+  if (high < group) dst = write_short_unsigned(dst, static_cast<unsigned>(high));
+  else {
+    dst = write_leading_digits(dst, static_cast<unsigned>(high / group));
+    write_eight_digits(dst, static_cast<unsigned>(high % group));
+    dst += 8;
+  }
+  write_eight_digits(dst, static_cast<unsigned>(n % group));
+  return dst + 8;
+}
+
+// Stage compact numeric arrays in bounded writes. A value that needs the
+// general formatter ends the prefix; the shallow traversal resumes there.
+inline std::uint32_t dump_number_prefix(std::string& out, const sv_value* data, std::uint32_t n) {
+  char buffer[512];
+  char* cursor = buffer;
+  std::uint32_t i = 0;
+  for (; i < n && data[i].is_number(); ++i) {
+    const auto& number = data[i].u.num;
+    const bool integer = number.is_int();
+    if (!integer && !number.has_raw()) break;
+    const std::size_t length = integer ? 20u : number.raw_size();
+    if (length >= sizeof(buffer)) break;
+    if (static_cast<std::size_t>(buffer + sizeof(buffer) - cursor) <= length) {
+      out.append(buffer, static_cast<std::size_t>(cursor - buffer));
+      cursor = buffer;
+    }
+    if (i) *cursor++ = ',';
+    if (integer) cursor = write_array_integer(cursor, number.int_value());
+    else {
+      copy_token_bytes(cursor, number.raw_data, length);
+      cursor += length;
+    }
+  }
+  out.append(buffer, static_cast<std::size_t>(cursor - buffer));
+  return i;
+}
+
+// Keep the closing quote pending between adjacent strings, so the
+// quote, comma and next opening quote can be appended together.
+inline std::uint32_t dump_string_prefix(std::string& out, const sv_value* data, std::uint32_t n) {
+  std::uint32_t i = 0;
+  for (; i < n && data[i].is_string(); ++i) {
+    const auto text = data[i].as_string_view();
+    if (text.size() <= 16) break;
+    if (i) out.append("\",\"", 3);
+    else out.push_back('"');
+    const auto first = find_first_escape(text);
+    out.append(text.data(), first);
+    if (first != text.size()) dump_escape_content(out, text.substr(first));
+  }
+  if (i) out.push_back('"');
+  return i;
 }
 
 inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, int indent) {
@@ -7478,9 +7726,8 @@ inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, 
           resume_mark = i ? out.size() : shallow_mark;
         }
         if (i) out.push_back(',');
-        detail::dump_escaped(out, data[i].first);
-        out.push_back(':');
-        if (!dump_scalar(out, data[i].second)) return false;
+        detail::dump_quoted<true>(out, data[i].first);
+        if (!dump_scalar<true>(out, data[i].second)) return false;
       }
       out.push_back('}');
       return true;
@@ -7500,12 +7747,17 @@ inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, 
         out.push_back(']');
         return true;
       }
-      for (std::uint32_t i = 0; i < n; ++i) {
+      std::uint32_t first = 0;
+      if (n >= 32) {
+        if (data[0].is_number() && data[1].is_number()) first = dump_number_prefix(out, data, n);
+        else if (data[0].is_string() && data[0].u.s.size > 16) first = dump_string_prefix(out, data, n);
+      }
+      for (std::uint32_t i = first; i < n; ++i) {
         resume_index = i;
         resume_mark = i ? out.size() : shallow_mark;
         if (i) out.push_back(',');
         const sv_value& e = data[i];
-        if (dump_scalar(out, e)) continue;
+        if (dump_scalar<true>(out, e)) continue;
         if (!dump_shallow_object_of_scalars(e)) return false;
       }
       out.push_back(']');
@@ -7617,8 +7869,7 @@ inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, 
           }
           if (f.idx > 0) out.push_back(',');
           const sv_member& kv = data[f.idx++];
-          detail::dump_escaped(out, kv.first);
-          out.push_back(':');
+          detail::dump_quoted<true>(out, kv.first);
           // Inline scalars to avoid extra stack frames.
           switch (kv.second.type()) {
             case sv_value::kind::null:
@@ -7658,30 +7909,24 @@ inline void dump_container_to(std::string& out, const sv_value& v, bool pretty, 
     case sv_value::kind::array: {
       const auto& a = v.as_array();
       out.push_back('[');
-      if (!a.empty()) out.push_back('\n');
       for (std::size_t idx = 0; idx < a.size(); ++idx) {
-        detail::dump_indent(out, indent + 2);
+        detail::dump_line(out, idx != 0, indent + 2);
         dump_to(out, a[idx], /*pretty=*/true, indent + 2);
-        if (idx + 1 != a.size()) out.append(",\n", 2);
-        else out.push_back('\n');
       }
-      if (!a.empty()) detail::dump_indent(out, indent);
+      if (!a.empty()) detail::dump_line(out, false, indent);
       out.push_back(']');
       return;
     }
     case sv_value::kind::object: {
       const auto& o = v.as_object();
       out.push_back('{');
-      if (!o.empty()) out.push_back('\n');
       for (std::size_t idx = 0; idx < o.size(); ++idx) {
-        detail::dump_indent(out, indent + 2);
+        detail::dump_line(out, idx != 0, indent + 2);
         detail::dump_escaped(out, o[idx].first);
         out.append(": ", 2);
         dump_to(out, o[idx].second, /*pretty=*/true, indent + 2);
-        if (idx + 1 != o.size()) out.append(",\n", 2);
-        else out.push_back('\n');
       }
-      if (!o.empty()) detail::dump_indent(out, indent);
+      if (!o.empty()) detail::dump_line(out, false, indent);
       out.push_back('}');
       return;
     }
@@ -7732,25 +7977,7 @@ inline std::size_t estimate_dump_reserve(const sv_value& v, bool pretty) {
   return 256;
 }
 
-} // namespace detail
-
-inline std::string dump(const sv_value& v, bool pretty = false) {
-  // Scalar output has no traversal or parallel scheduling cost to estimate.
-  if (v.is_null()) return "null";
-  if (v.is_bool()) return v.as_bool() ? "true" : "false";
-  if (v.is_number()) {
-    const auto& n = v.u.num;
-    if (n.has_raw() && !n.is_int()) return std::string(n.raw_data, n.raw_size());
-    std::string out;
-    if (n.is_int()) detail::dump_int64(out, n.int_value());
-    else detail::dump_double(out, n.double_value());
-    return out;
-  }
-  if (v.is_string() && v.as_string_view().size() <= 16) {
-    std::string out;
-    detail::dump_escaped(out, v.as_string_view());
-    return out;
-  }
+inline std::string dump_with_reserve(const sv_value& v, bool pretty) {
   struct dump_reserve_hints {
     std::size_t compact{0};
     std::size_t pretty{0};
@@ -7824,6 +8051,67 @@ inline std::string dump(const sv_value& v, bool pretty = false) {
   return out;
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline std::string integer_string(std::int64_t value) {
+  char digits[20]; // Includes the sign of INT64_MIN.
+  const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+  return std::string(digits, static_cast<std::size_t>(end - digits));
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline std::string dump_string_or_container(const sv_value& v, bool pretty) {
+  if (v.is_string() && v.as_string_view().size() <= 16) {
+    if (v.as_string_view().empty()) return "\"\"";
+    char quoted[2 + 16 * 6];
+    const auto size = write_short_quoted<false>(quoted, v.as_string_view());
+    return std::string(quoted, size);
+  }
+  return dump_with_reserve(v, pretty);
+}
+
+} // namespace detail
+
+inline std::string dump(const sv_value& v, bool pretty = false) {
+  if (v.is_null()) return "null";
+  if (v.is_bool()) {
+    // Keep the literal lengths constant for the short-string constructors.
+    if (v.as_bool()) return std::string("true", 4);
+    return std::string("false", 5);
+  }
+  if (v.is_number()) {
+    const auto& n = v.u.num;
+    if (n.has_raw() && !n.is_int()) {
+      const auto length = n.raw_size();
+      if (length >= 4 && length <= 8) {
+        // Two bounded, possibly overlapping words cover the entire short token.
+        std::string out(8, '\0');
+        detail::copy_token_bytes(out.data(), n.raw_data, length);
+        out.resize(length);
+        return out;
+      }
+      return std::string(n.raw_data, length);
+    }
+    if (n.is_int()) {
+      const auto value = n.int_value();
+      if (static_cast<std::uint64_t>(value) < 10)
+        return std::string(1, static_cast<char>('0' + value));
+      return detail::integer_string(value);
+    }
+    std::string out;
+    detail::dump_double(out, n.double_value());
+    return out;
+  }
+  return detail::dump_string_or_container(v, pretty);
+}
+
 // Multithreaded dump for arena-backed DOM values (sv_value).
 inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt = {}) {
   // Fast reject: only parallelize top-level arrays/objects that are large enough.
@@ -7889,14 +8177,7 @@ inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt 
             }
             for (unsigned t = 0; t < used; ++t) ctx.futures[t].get();
             out.push_back('[');
-            bool first = true;
-            for (unsigned t = 0; t < used; ++t) {
-              if (ctx.chunks[t].empty()) continue;
-              if (!first) out.push_back(',');
-              out.append(ctx.chunks[t]);
-              first = false;
-            }
-            out.push_back(']');
+            detail::append_dump_chunks(out, ctx.chunks.data(), used, true, ']');
             return;
           }
         } else if (v.type() == sv_value::kind::object) {
@@ -7919,8 +8200,7 @@ inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt 
                 buf.reserve((end - begin) * 96u);
                 for (std::size_t i = begin; i < end; ++i) {
                   if (i != begin) buf.push_back(',');
-                  detail::dump_escaped(buf, o[i].first);
-                  buf.push_back(':');
+                  detail::dump_quoted<true>(buf, o[i].first);
                   dump_to(buf, o[i].second, /*pretty=*/false, 0);
                 }
               });
@@ -7928,14 +8208,7 @@ inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt 
             }
             for (unsigned t = 0; t < used; ++t) ctx.futures[t].get();
             out.push_back('{');
-            bool first = true;
-            for (unsigned t = 0; t < used; ++t) {
-              if (ctx.chunks[t].empty()) continue;
-              if (!first) out.push_back(',');
-              out.append(ctx.chunks[t]);
-              first = false;
-            }
-            out.push_back('}');
+            detail::append_dump_chunks(out, ctx.chunks.data(), used, true, '}');
             return;
           }
         }
@@ -7991,9 +8264,7 @@ inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt 
           begin = end;
         }
         for (unsigned t = 0; t < used; ++t) ctx.futures[t].get();
-        for (unsigned t = 0; t < used; ++t) out.append(ctx.chunks[t]);
-        detail::dump_indent(out, indent);
-        out.push_back(']');
+        detail::append_dump_chunks(out, ctx.chunks.data(), used, false, ']', indent);
         return;
       }
       if (v.type() == sv_value::kind::object) {
@@ -8046,9 +8317,7 @@ inline void dump_to_mt(std::string& out, const sv_value& v, dump_mt_options opt 
           begin = end;
         }
         for (unsigned t = 0; t < used; ++t) ctx.futures[t].get();
-        for (unsigned t = 0; t < used; ++t) out.append(ctx.chunks[t]);
-        detail::dump_indent(out, indent);
-        out.push_back('}');
+        detail::append_dump_chunks(out, ctx.chunks.data(), used, false, '}', indent);
         return;
       }
 

@@ -101,6 +101,13 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
       for (std::size_t j = 0; j < str_len / 6; ++j) out += "\xE4\xBD\xA0\xE5\xA5\xBD";
       out += std::string(str_len % 6, 'x') + '"';
     }
+    else if (mode == "bmp_strings" || mode == "unicode_escapes") {
+      const std::string_view unit = mode == "bmp_strings"
+          ? "\xED\x95\x9C\xE0\xA0\x80" : R"(\u5b89\uD83D\uDE03\u0061)";
+      out += '"';
+      for (std::size_t j = 0; j < str_len; ++j) out += unit;
+      out += '"';
+    }
     else if (mode == "mixed_utf8") {
       out += '"';
       const std::string_view samples[] = {"\xC3\xA9\xCE\xA9", "\xCE\xBB\xE4\xB8\xAD\xF0\x9F\x98\x80\x61", "\xF0\x9F\x98\x80\xF0\x9F\x8C\x8D", "\xED\x95\x9C\xEA\xB8\x80\xE4\xB8\xAD"};
@@ -121,7 +128,7 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
       out += R"(\n\u0041)" "\xE4\xB8\xAD\xF0\x9F\x8C\x8D" R"(", "empty" : {}} })";
     }
     else if (mode == "empty") out += "{\"a\":[],\"b\":{}}";
-    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, strings, escaped_strings, dense_escapes, utf8_strings, mixed_utf8, mixed_records, mixed_numbers, empty, scalar, or scalar:<JSON>");
+    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, strings, escaped_strings, dense_escapes, utf8_strings, bmp_strings, unicode_escapes, mixed_utf8, mixed_records, mixed_numbers, empty, scalar, or scalar:<JSON>");
   }
   out += ']';
   return out;
@@ -270,6 +277,55 @@ int main(int argc, char** argv) {
   if (iters == 0 || runs == 0) {
     std::cerr << "iterations and runs must be positive\n";
     return 2;
+  }
+
+  if (mode == "batch") {
+    const std::string input = "{\"id\":11,\"name\":\"" + std::string(str_len, 's') + "\"}";
+    std::vector<std::string_view> inputs(n_objects, input);
+    std::vector<chjson::document_parse_result> results(n_objects);
+    auto measure = [&] {
+      const auto start = clock_type::now();
+      for (std::size_t i = 0; i < iters; ++i)
+        chjson::parse_many_into(results.data(), inputs.data(), inputs.size());
+      const auto elapsed = clock_type::now() - start;
+      for (const auto& result : results)
+        if (result.err || !result.doc.root().find("name")) throw std::runtime_error("invalid batch result");
+      return bench_result{std::chrono::duration<double>(elapsed).count(), input.size() * n_objects * iters};
+    };
+    const auto result = run_median(runs, measure);
+    print_mbps("parse(batch)", result);
+    std::cout << result.seconds * 1e9 / iters << " ns/batch\n";
+    return 0;
+  }
+  if (mode == "late_error") {
+    std::string input(n_objects, ' ');
+    if (str_len)
+      for (std::size_t i = str_len; i <= input.size(); i += str_len) input[i - 1] = '\n';
+    input += '?';
+    chjson::view_document doc;
+    print_mbps("parse(late_error)", run_median(runs, [&] {
+      const auto start = clock_type::now();
+      for (std::size_t i = 0; i < iters; ++i) {
+        const auto err = chjson::parse_view_into(doc, input);
+        if (err.code != chjson::error_code::invalid_value || err.offset != n_objects)
+          throw std::runtime_error("incorrect error location");
+        do_not_optimize(err.column);
+      }
+      return bench_result{std::chrono::duration<double>(clock_type::now() - start).count(), input.size() * iters};
+    }));
+    return 0;
+  }
+  if (mode == "large_floats") {
+    const auto input = make_workload("floats", n_objects, 0);
+    {
+      const auto parsed = chjson::parse(input);
+      if (parsed.err || parsed.doc.root().as_array().size() != n_objects) {
+        std::cerr << "unexpected number of parsed elements\n";
+        return 1;
+      }
+    }
+    print_mbps("parse(large_floats)", run_median(runs, [&] { return bench_parse_dom(input, iters); }));
+    return 0;
   }
 
   const std::string payload = make_workload(mode, n_objects, str_len);

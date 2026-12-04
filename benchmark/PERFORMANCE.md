@@ -4,6 +4,193 @@ The public API and C++17 requirement are unchanged. The changes use bounded load
 unsigned integer arithmetic and standard library facilities; they require neither
 CPU-specific flags nor padded input.
 
+## December 2, 2026 arena statistics and document reset
+
+The public header in this round has SHA-256 `a8adf8962c7a4a57375dfcbde87807232dbeb12a43005d5724d277663f03d962`. Its baseline is `62ce79723d73796ba49d6b0cf783e1982e996bc4dfd3e0d4a4e0470905cbd741`, the default retained after the short-string follow-up. A document memory snapshot now accumulates committed and used bytes together while walking the arena blocks once. The two counters follow the field order in each block header. The allocator needs no extra counters or per-allocation updates. A document reset releases worker resources and destroys the arena directly, skipping the pass that marks blocks reusable during a clear.
+
+| Release configuration | Snapshot, 4 blocks | Snapshot, 12 blocks | Snapshot, 20 blocks | Reset, 4 live blocks | Reset, 8 live blocks | Reset, 12 live blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ARM64 | 1.333× | 1.826× | 1.825× | 1.040× | 1.047× | 1.030× |
+| x86_64 under Rosetta 2 | 1.239× | 1.523× | 1.965× | 1.047× | 1.087× | 1.093× |
+| ARM64 with chfloat | 1.334× | 1.606× | 1.797× | 1.033× | 1.017× | 1.029× |
+
+Each entry is the median paired speedup from 18 balanced fresh-process comparisons on a shared Apple M4 Max. A second copy of the baseline measurement provided a timing control. There were 102 lifecycle cases per build, including empty arenas, partially consumed snapshots, retained empty blocks, and resets after a clear. Every primary median below baseline received 36 further measurements, along with full-snapshot and reset guards. Static callers reading only used bytes, committed bytes or input capacity generated the same instructions before and after the change on all three builds. [Raw timings, source for the lifecycle benchmarks and reconstruction patch](results/2026-12-02-arena-lifecycle.json)
+
+For resets after a prior clear on ARM64 with chfloat, the 8- and 12-block repeat medians were 0.997× and 0.999×. The candidate took longer in 20/36 and 18/36 comparisons respectively. For the weaker single-field readings, separately built dedicated reader executables matched the baseline machine-code section for each tested field and configuration. Shared-host timing still fluctuated between repeated executions of identical code.
+
+All three Release builds ran the standard driver with 32 workloads, 200 throughput cells, three alternating process pairs and three timed repetitions. Their benchmark machine-code sections (`__TEXT,__text`) matched the respective baseline byte-for-byte. In 27 additional native process triples the short-string reuse ratio was 0.996×, with a 0.997× same-binary control. Reusing output for the late nested object gave 1.012×, with a 1.012× control. The existing limitations of those writers remain.
+
+The change passed all seven CTest targets in native Release, ASan/UBSan, Rosetta and ARM64 with chfloat. Regression coverage includes a live block between two unused reserved blocks, releasing a parsed document's parallel storage and parsing another input into it. A separate deterministic sequence exercised 100,000 operations and checked both documents after every operation. Usage and capacity matched the individual arena counters, and the complete sequence matched the baseline digest on all three numeric builds.
+
+Other trials removed the preliminary sizing pass from explicit parallel dumps, skipped the thread pool for single-item containers, grouped short-string bytes, and maintained an eager committed-byte count. Faster parallel array dumps came with slower scalar cases in separate-process checks. Eager accounting reduced native owning-view throughput for a Boolean scalar to 0.73×. Counting the first and last arena blocks separately helped some multi-block snapshots but slowed static reads from a single block. The shipped reduction keeps the individual-field readers intact.
+
+The following commands reconstruct this round's baseline from the shipped header and run the snapshot comparison. Use the reconstructed header when reproducing the earlier December 2 sections below.
+
+```sh
+mkdir -p build/lifecycle/base/include/chjson
+cp include/chjson/chjson.hpp build/lifecycle/base/include/chjson/
+python3 -c 'import json,sys; sys.stdout.write(json.load(open("benchmark/results/2026-12-02-arena-lifecycle.json"))["reverse_patch_from_shipped"])' | patch -s -p1 -d build/lifecycle/base
+python3 -c 'import json,pathlib; r=json.load(open("benchmark/results/2026-12-02-arena-lifecycle.json")); pathlib.Path("build/lifecycle/static.cpp").write_text(r["reproduction"]["static.cpp"])'
+c++ -std=gnu++17 -O3 -DNDEBUG -Ibuild/lifecycle/base/include build/lifecycle/static.cpp -o build/lifecycle/before
+c++ -std=gnu++17 -O3 -DNDEBUG -Iinclude build/lifecycle/static.cpp -o build/lifecycle/after
+build/lifecycle/before 12 0 0 180000
+build/lifecycle/after 12 0 0 180000
+```
+
+## December 2, 2026 follow-up on short strings and late nested objects
+
+At the end of this follow-up, the public header was byte-for-byte identical to the version that entered it (SHA-256 `62ce79723d73796ba49d6b0cf783e1982e996bc4dfd3e0d4a4e0470905cbd741`). The two reported output bottlenecks can both be accelerated. Each candidate also slowed another workload in repeated measurements, so none qualified for the default build. The preceding round's numeric-array, parsing and parallel-memory improvements are still present. Its two reported output regressions remain open in the default build.
+
+The broad candidate scans and copies plain spans during in-situ escape decoding, batches adjacent escapes, reduces arena allocation overhead, and writes consecutive plain string members of a wide object into a bounded buffer. A control byte or nested member returns control to the general writer at the correct separator. The following ratios compare the **experimental patch** with the version entering this follow-up. The mean gives equal weight to each of the 200 workload/operation combinations.
+
+| Release configuration, Apple M4 Max | Short string, reused output | Late nested object, reused output | Geometric mean |
+| --- | ---: | ---: | ---: |
+| Native ARM64 | 1.152× | 3.263× | 1.065× |
+| x86_64 under Rosetta 2 | 1.126× | 3.253× | 1.071× |
+| Native ARM64 with chfloat | 1.390× | 3.276× | 1.064× |
+
+In independent native processes timing just the selected operation, the two target ratios were 1.160× and 3.150×. Against the earlier `b8ecc87e…` baseline, the broad candidate's full native matrix gave 1.235× and 3.195× for the targets and 1.114× overall. The independent checks also reproduced losses. Values in the final column compare two measurements of the same previous executable in the same rounds.
+
+| Change evaluated independently | Configuration and operation | Candidate / previous, separate processes | Previous / previous |
+| --- | --- | ---: | ---: |
+| Broad candidate | Native, mixed UTF-8, reused output | 0.959× | 0.993× |
+| Broad candidate | Native, mixed records, DOM parse | 0.967× | 1.000× |
+| Broad candidate | Rosetta, empty containers, DOM parse | 0.898× | 0.996× |
+| Short quote encoder and wide root-object prefix only | Native, escaped short string, fresh output | 0.956× | 1.000× |
+| Wide root-object prefix alone | Native, integer array, reused output | 0.964× | 1.005× |
+| Wide root-object prefix, short quote table and dense-escape writer | Rosetta, null scalar, reused output | 0.892× | 0.999× |
+
+The broad candidate improved sparse escaped-string in-situ parsing by 7.5% in the independent native check. Its empty-container DOM parse lost to the previous Rosetta build in all 15 independent CPU-time rounds. Moving the optimization into the short encoder recovered some unrelated scalar output performance, but fresh escaped short strings still lost in 13 of 15 native process rounds. Even the isolated object-prefix change lost integer-array output throughput in 19 of 20 independent native rounds. These changes affect the generated code of a header-only library. The timings establish the executable-level effect on this machine. They do not identify instruction layout as its cause.
+
+**Verification.** Each of the three configurations exercised 32 workloads and 200 distinct operations. For the broad candidate, five rotated fresh-process rounds used three timed repetitions per executable. Every primary cell below either baseline went through an in-process wall-time check, followed by process-CPU-time and separate-process checks for selected losses. All comparisons included a second previous-build measurement. The results file records the ordering method, iteration counts and all raw rates. Five repository JSON files provided another 30 native workload/operation pairs. The native supplemental cases covered four batch sizes, a late error with and without newlines, and an array of 2.4 million floating-point numbers. Across 32 workloads and three configurations the broad candidate did not increase any reported arena, input-buffer or parallel-storage counter versus the previous version.
+
+Both the default header and the broad candidate passed all seven CTest targets under native Release, ASan/UBSan, Rosetta and ARM64 with chfloat. Five parser entry points matched the original baseline on output and error locations across 210,240 differential inputs. Each of the three numeric configurations also matched 2,000,000 integer outputs and 600,000 decimal inputs across four rounding modes. After restoring the default, the repository comparison driver ran the complete matrix again with its original iteration counts and three process pairs per configuration.
+
+The patch applies to the archived 62ce7972 baseline reconstructed above. Its resulting SHA-256 is `614abd84b3d9c92980c68d283243c7f827c0d960e82ac0a38bdcefdb90671cff`. To reproduce its native comparison without changing the checkout's header, build both benchmark executables against separate include directories. [Experimental patch](results/2026-12-02-chjson-candidate.patch) · [Full matrices, repeat measurements and header hashes](results/2026-12-02-chjson-regression-followup.json)
+
+```sh
+mkdir -p build/repro-followup/include/chjson
+cp build/lifecycle/base/include/chjson/chjson.hpp build/repro-followup/include/chjson/
+patch -s -p1 -d build/repro-followup < benchmark/results/2026-12-02-chjson-candidate.patch
+c++ -std=gnu++17 -O3 -DNDEBUG -Ibuild/lifecycle/base/include benchmark/benchmark_main.cpp -o build/repro-followup/previous
+c++ -std=gnu++17 -O3 -DNDEBUG -Ibuild/repro-followup/include benchmark/benchmark_main.cpp -o build/repro-followup/candidate
+python3 benchmark/compare_baseline.py --baseline build/repro-followup/previous \
+  --candidate build/repro-followup/candidate --extended --short-scalars --runs 3 \
+  --samples 5 --output build/repro-followup/comparison.json
+```
+
+## December 2, 2026 incremental measurements
+
+The baseline is the final header from the December 1 follow-up (SHA-256 `b8ecc87ed7c90504450fbbe4cc6402649c6da0920d81488cce4480dc2042f131`). On the shared Apple M4 Max, the equal-weight geometric mean across 32 workloads and 200 operations was **1.046×**. The median was **1.006×** and 120 cells measured at or above baseline. Each cell uses the median of five alternating Release process pairs, with three timed runs per executable. A value above one indicates higher throughput. [Paired readings, memory measurements and header hashes](results/2026-12-02-arm64.json)
+
+| Numeric array | Compact dump | Compact dump, reused output |
+| --- | ---: | ---: |
+| integers | 1.372× | 1.385× |
+| long_integers | 1.071× | 1.105× |
+| floats | 1.985× | 2.103× |
+| mixed_numbers | 1.827× | 1.915× |
+
+| Workload | DOM parse | Owning view, reused document |
+| --- | ---: | ---: |
+| objects | 1.002× | 1.145× |
+| mixed_records | 1.006× | 1.092× |
+| late_nested_object | 0.965× | 1.245× |
+| mt_objects_2m | 1.020× | 1.013× |
+| mt_objects_8m | 1.033× | 1.053× |
+
+The read-only string parser sizes pairs of adjacent Unicode escapes together, then validates each code point during decoding. On the Unicode-escape workload, the borrowed and owning views measured 1.228× and 1.266×. The parser reads the first eight digits of a long integer together. It switches back to scalar reads for short runs and resumes whole-word loads when long tokens recur. The long-integer array measured 1.263× for DOM parsing and 1.258× for owning-view reuse. The array writer emits decimal digits in groups and preserves the original spelling of raw number tokens. Owning views copy plain strings into available arena space directly. Parallel parsing sizes its initial worker buffers from the spans already found by the splitter. Large slices use a 16 KiB granularity within their previous per-worker budget to reduce the number of partially occupied pages. Parallel dumping reserves the combined output size after the worker strings are ready. For the 8 MiB workload with four workers, fresh compact output measured 1.643× for the arena DOM and 1.435× for the legacy DOM. Reusing the destination measured 1.210× and 1.163× respectively.
+
+| Objects workload | Cold parallel capacity, bytes | Peak RSS, parse only | Peak RSS, parse then four-worker compact dump |
+| --- | ---: | ---: | ---: |
+| 2 MiB | 6,365,440 → 2,883,584 | 6.44 → 6.27 MiB | 14.95 → 12.30 MiB |
+| 8 MiB | 16,777,216 → 10,747,904 | 19.27 → 19.28 MiB | 56.83 → 44.66 MiB |
+
+Peak RSS is the median of 11 independent processes per build and includes input generation. The cold capacity is the document's allocated parallel storage. The release benchmark executable occupied 278,200 bytes before and 278,768 bytes after the change.
+
+### Regression and stopping checks
+
+The lowest primary cell was `scalar_string` / `dump(reuse)` at 0.894×. Both order-paired medians and separate process medians were checked. The 92 cells below baseline by either calculation received 31 warm alternating pairs in a separate driver. Their lowest result was 0.962× for `scalar_float` / `parse(in_situ)`. A longer 41-pair check of every recheck below 0.98 and selected scalar and object operations had a minimum of 0.957× for `scalar_string` / `dump(reuse)`. The four archived JSON inputs measured 0.961–1.153× across 24 operations. The secondary 52-cell comparisons measured 1.099× under Rosetta x86_64 and 1.102× on ARM64 with chfloat.
+
+For each selected operation, 15 further comparisons rotated one candidate process and two baseline processes to estimate run-to-run variation. The lowest selected cell in that check was 0.906× for `late_nested_object` / `dump(reuse)`. For serializing individual JSON values into new strings, the ratios were zero 1.400×, true 2.891×, null 1.215×, exponent 1.090×. No secondary cell fell below 0.95× and no supplemental case fell below 0.97× in their paired medians.
+
+Extending the new integer writer to scalar appends slowed short scalar output, so the final change uses it only for numeric arrays. Key lookup variants accelerated selected key widths but slowed other widths or early hits. An alternative floating-point parser changed the exception flags or `errno` in 47,339 of 800,000 comparisons. Grouping the split spans more tightly cut throughput on the large object parse. An intermediate iteration measured 1.027× on the same matrix and 0.872× on a longer check of borrowed empty containers. A subsequent iteration measured 1.028× overall, but fresh-process checks found that returning zero and null still cost more than the baseline. Moving string and container handling out of the numeric and literal paths addressed this cost. The process-level rechecks are included in the data. Later experiments compared a single escape or four escapes per sizing step with the retained pair. The 768-byte numeric output buffer requires 256 extra stack bytes per call and showed mixed timing results across builds. The accepted implementation keeps the original 512-byte buffer. A two-block check for 17–32 byte strings improved plain text, but an escape at the final byte of a 17-byte value reduced throughput by 8.3% against the retained header. A four-word escape scan improved the medium-width cases and gave 0.952× baseline when returning a short plain string. Neither scan was retained. The individual readings are in the data. These trials and the remaining slower measurements bound the performance conclusion to the tested configurations.
+
+All seven CTest targets passed in native Release, ASan/UBSan, Rosetta x86_64 and ARM64 with chfloat. Five parsing APIs produced matching output signatures and error locations across 159,480 differential inputs, including byte mutations in consecutive Unicode escapes and arrays with changing integer widths. On each of the three numeric builds, 2,000,000 integer outputs matched `std::to_chars` and 600,000 decimal values matched the configured backend bit-for-bit across four rounding modes. A further 800,000 decimal inputs produced matching double bits, exception flags and errno on native ARM64 in both the DOM and owning-view APIs. Regression tests cover integer-width boundaries, raw-token lengths, uneven nested objects, owned string lifetimes, prefixed parallel output and a zero parallelization threshold on empty containers.
+
+To reproduce the primary comparison in this checkout, the saved baseline header is in `build/dec2/base/chjson/chjson.hpp`. Its Git blob is `7b87ee05b4bb2e2b500df94230c7510b12703f1e`. The result file includes a reverse patch for reproducing that baseline from the candidate on another checkout. The commands below reconstruct and verify it in a fresh build directory.
+
+```sh
+mkdir -p build/dec2/reproduce-base/chjson
+cp build/lifecycle/base/include/chjson/chjson.hpp build/dec2/reproduce-base/chjson/chjson.hpp
+python3 -c 'import json,sys; sys.stdout.write(json.load(open("benchmark/results/2026-12-02-arm64.json"))["baseline"]["reverse_patch_from_candidate"])' | patch -s -p1 -d build/dec2/reproduce-base
+python3 -c 'import hashlib,json,pathlib; p=pathlib.Path("build/dec2/reproduce-base/chjson/chjson.hpp"); assert hashlib.sha256(p.read_bytes()).hexdigest()==json.load(open("benchmark/results/2026-12-02-arm64.json"))["baseline"]["header_sha256"]'
+cmake -S . -B build/dec2/reproduce -DCMAKE_BUILD_TYPE=Release \
+  -DCHJSON_BUILD_CONFIG_TESTS=ON -DCHJSON_BUILD_BENCHMARKS=ON \
+  -DCHJSON_BASELINE_INCLUDE="$PWD/build/dec2/reproduce-base"
+cmake --build build/dec2/reproduce --config Release --parallel
+ctest --test-dir build/dec2/reproduce -C Release --output-on-failure
+python3 benchmark/compare_baseline.py --baseline build/dec2/reproduce/chjson_baseline_bench \
+  --candidate build/dec2/reproduce/chjson_bench --extended --short-scalars \
+  --runs 3 --samples 5 --output build/dec2/reproduce/throughput.json
+```
+
+## December 2026 follow-up
+
+The baseline is `237bfcdb840912bdcc762ad6192e30b061c431b8`. Both executables use the same benchmark source and C++17 Release flags. The primary measurements used a shared Apple M4 Max host, macOS 26.1 and Apple Clang 17. Each of the 32 workloads ran in five process pairs with alternating order and three timed runs per process. Each cell below is the median of the five paired throughput ratios. Across the 200 cells the equal-weight geometric mean was **1.172×**, the median was **1.029×**, and 158 cells measured at or above baseline. [All paired samples, storage counts and binary hashes](results/2026-12-01-arm64-followup.json)
+
+| Input | DOM parse | In situ reuse | Borrowed view reuse | Owning view reuse | Compact dump | Compact dump reuse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| integers | 1.95× | 1.92× | 1.95× | 2.39× | 2.50× | 2.68× |
+| long_integers | 1.23× | 1.23× | 1.23× | 1.36× | 1.89× | 1.89× |
+| floats | 1.24× | 1.23× | 1.26× | 1.23× | 1.94× | 2.01× |
+| bmp_strings | 13.91× | 14.72× | 16.89× | 12.75× | 1.21× | 1.15× |
+| unicode_escapes | 1.24× | 1.27× | 1.17× | 1.17× | 1.10× | 1.16× |
+| mixed_utf8 | 1.40× | 1.40× | 1.48× | 1.43× | 1.14× | 1.12× |
+| empty_containers | 0.99× | 0.97× | 1.01× | 1.02× | 1.20× | 1.26× |
+| mixed_records | 1.02× | 1.00× | 0.98× | 1.01× | 1.06× | 1.06× |
+| scalar_seven_digits | 0.99× | 1.00× | 1.03× | 1.02× | 1.07× | 1.04× |
+| scalar_exponent | 1.59× | 0.99× | 1.07× | 0.99× | 2.09× | 0.92× |
+
+Integer arrays now fill reserved slots directly. Numeric-array serialization batches digits, raw tokens and separators in a bounded buffer. Object keys and long string arrays need fewer appends. Plain quoted strings of 17–32 bytes are emitted in one append with two bounded 16-byte copies. Short quoted roots construct the returned string directly from the encoded bytes. Short numeric tokens use bounded copies for both stable storage and the conversion scratch buffer. Arena resets visit the blocks reached by the last allocation. Short, exactly representable decimal roots can skip the general floating-point converter. For plain fractions whose final digit already proves inexactness, the parser goes directly to the configured converter. Validation of long runs of three-byte UTF-8 now handles the special second-byte bounds for E0 and ED in groups. The `bmp_strings` generator deliberately alternates those leads. The mixed UTF-8 row includes several byte widths and is a better reference for heterogeneous text.
+
+### Checks on weaker results
+
+For the 44 cells below baseline under either primary median calculation, a second driver ran one benchmark operation at a time, alternating two separately compiled libraries in the same process for 31 pairs. The lowest paired median in this check was **0.966×** for `scalar_float` / `parse(owning_view_reuse)` (primary **0.984×**). The primary run and isolated recheck both remain in the data. On three archived JSON files, 17 pairs for each of six operations gave medians of 0.984–1.119×. A separate 11-pair release-process comparison of 16 decimal roots gave 1.067–1.585× for DOM parsing, with the lowest result on `0.00000000000000000001` (45.1 to 42.3 ns per document, separately measured medians). A longer 41-pair check gave short string dump 1.254×, 7-digit dump 1.001×, 9-digit dump 1.001×, Chinese DOM parse 1.003×, nested-tail owning view 0.987×, scalar_float parse(owning_view_reuse) 1.064×, archived JSON owning view 0.993×.
+
+The secondary matrices used ten workloads and 68 cells apiece with five process pairs. Their geometric means were 1.570× on x86_64 under Rosetta and 1.428× on ARM64 with optional chfloat revision `80bd502`. Native x86 hardware, Windows and Linux were outside this measurement set.
+
+### Batches, errors and large numeric arrays
+
+For the small-object batch workload, 2, 8, 16 and 32 documents per call reached 14.0–39.1× across nine alternating process pairs. The caller can finish up to 1 KiB of input directly, with a cap of 128 documents. Reading the error position after 100,000 bytes of whitespace reached 1.8–2.1× across five newline spacings.
+
+On 1,200,000 floating-point elements, median DOM throughput rose from 528 to 665 MiB/s. On 2,400,000 elements the baseline lost 15 values at the worker boundaries on this host. The revised splitter shares one comma boundary between neighboring ranges, verifies each element count and waits for all workers before fallback. It returned all 2,400,000 at a median of 5211 MiB/s. The benchmark rejects an incorrect count before timing. The Apple strtod path also uses the platform C locale directly to avoid contention between workers.
+
+### Resource use and correctness
+
+All 32 workloads reported matching arena usage, committed storage, input capacity and parallel storage on both revisions. The native benchmark executable measured 280,056 bytes for the baseline and 278,192 bytes for the candidate. Nine pairs of new processes per input measured peak RSS on five workloads. The difference between process medians ranged from -16 KiB on `mixed_records` to +656 KiB on `mt_objects_8m`. The report includes every RSS sample.
+
+The seven CTest targets passed in native ARM64 Release, ARM64 ASan + UBSan, x86_64 Release under Rosetta and ARM64 with optional chfloat. Across five parsing APIs, two 60,000-input differential corpora matched the baseline on error code, offset, line, column and serialized output digests. A further 600,000 decimal inputs per build matched the configured conversion backend bit for bit across four rounding modes on native ARM64, x86_64 under Rosetta and ARM64 with chfloat. Tests also cover negative zero and malformed numeric arrays at partition boundaries.
+
+### Stopping point and reproduction
+
+We retained the 512-byte numeric output buffer. Both 256 and 1,024 bytes improved selected rows and lost throughput on others. Wider UTF-8 groups slowed short ordinary text, and replacing the integer-array scan with `std::from_chars` slowed long-integer arrays. Forcing inlining throughout short-root dispatch also hurt multiple scalar cases. A 64-byte quoted-string buffer slowed some string workloads compared with the preceding candidate. Two bounded word copies for 17–32 bytes improved output for wide objects with a nested tail, so we retained that version. Separately outlining the returned short-string formatter gave smaller gains on short strings and reduced numeric-root dump throughput, so we kept the direct return. The preceding version measured 1.1713× on the same matrix and the final version measured 1.1719× in a separate run. These full-matrix differences are small relative to the variation between processes. The observed trade-offs and the remaining slower cells limit the conclusion to the tested workloads and platforms.
+
+```sh
+mkdir -p build/followup-base/chjson
+git show 237bfcd:include/chjson/chjson.hpp > build/followup-base/chjson/chjson.hpp
+cmake -S . -B build/followup -DCMAKE_BUILD_TYPE=Release \
+  -DCHJSON_BUILD_CONFIG_TESTS=ON -DCHJSON_BUILD_BENCHMARKS=ON \
+  -DCHJSON_BASELINE_INCLUDE="$PWD/build/followup-base"
+cmake --build build/followup --config Release --parallel
+ctest --test-dir build/followup -C Release --output-on-failure
+python3 benchmark/compare_baseline.py --baseline build/followup/chjson_baseline_bench \
+  --candidate build/followup/chjson_bench --extended --short-scalars \
+  --runs 3 --samples 5 --output build/followup/throughput.json
+build/followup/chjson_bench 16 5000 3 batch 2
+build/followup/chjson_bench 100000 600 3 late_error 80
+build/followup/chjson_bench 2400000 5 3 large_floats
+```
+
 ## December 2026 optimization round
 
 The baseline is the header at `e8404796e3fb2578182fc2869c7b601991507e50`, the revision immediately before this round. Both binaries use the current benchmark source and the same C++17 Release flags. Measurements were made on an Apple M4 Max with Apple Clang 17. Each workload has five independent process pairs with alternating order and three timed runs per process.

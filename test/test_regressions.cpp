@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 
+#include <cfenv>
 #include <clocale>
 #include <future>
 #include <thread>
@@ -65,6 +66,17 @@ static void test_utf8_and_boundaries() {
 }
 
 static void test_document_moves_and_reuse() {
+  for (std::size_t n = 1; n <= 17; ++n) {
+    document doc;
+    std::string original = "abcdefghijklmnopq";
+    original.resize(n);
+    doc.assign_buffer(original);
+    doc.assign_buffer(doc.buffer());
+    CHJSON_CHECK(doc.buffer() == original);
+    // The overlapping view includes the old string terminator.
+    doc.assign_buffer(std::string_view(doc.buffer().data() + 1, n));
+    CHJSON_CHECK(doc.buffer() == original.substr(1) + char(0));
+  }
   CHJSON_CHECK(sv_value("text").is_string());
   CHJSON_CHECK(sv_value("text").as_string_view() == "text");
   CHJSON_CHECK(sv_value(nullptr).is_null());
@@ -194,6 +206,13 @@ static void test_parallel_and_deep_dump() {
       std::string serial;
       dump_to(serial, result.doc.root(), pretty);
       CHJSON_CHECK(dump_mt(result.doc.root(), {pretty, 4, 1, 1}) == serial);
+    }
+    if (repeat == 2) {
+      result.doc.reset();
+      const auto empty = result.doc.memory_usage();
+      CHJSON_CHECK(result.doc.root().is_null() && empty.arena_capacity == 0);
+      CHJSON_CHECK(empty.parallel_capacity == 0 && empty.parallel_resource_bytes == 0);
+      CHJSON_CHECK(!parse_in_situ_into(result.doc, "[1]"));
     }
   }
   std::vector<std::string_view> inputs(64, "{\"k\":\"v\"}");
@@ -363,12 +382,37 @@ static void test_escape_dump_spans() {
       CHJSON_CHECK(dump(sv_value(std::string_view(raw))) == expected);
     }
   }
-  // Short views with no accessible trailing padding exercise the vector tail.
-  for (std::size_t n = 1; n <= 64; ++n) {
+  // Plain and numeric views end exactly at the allocation boundary.
+  for (std::size_t n = 3; n <= 33; ++n) {
     auto data = std::make_unique<char[]>(n);
     std::fill_n(data.get(), n, 'x');
-    data[0] = '\n';
-    CHJSON_CHECK(dump(sv_value(std::string_view(data.get(), n))) == "\"\\n" + std::string(n - 1, 'x') + '"');
+    const std::string_view text(data.get(), n);
+    std::string out = "prefix";
+    dump_to(out, sv_value(text));
+    CHJSON_CHECK(out == "prefix\"" + std::string(n, 'x') + '"');
+
+    std::fill_n(data.get(), n, '0');
+    data[0] = '1';
+    data[1] = '.';
+    data[n - 1] = '5';
+    auto parsed = parse(text);
+    CHJSON_CHECK(!parsed.err && dump(parsed.doc.root()) == text);
+    CHJSON_CHECK(parsed.doc.root().as_double() == detail::parse_double(text));
+  }
+  // Each possible escape position, including the overlap of the two end
+  // loads, must work with no padding beyond the view or the output prefix.
+  for (std::size_t n = 1; n <= 65; ++n) {
+    auto data = std::make_unique<char[]>(n);
+    std::fill_n(data.get(), n, 'x');
+    for (std::size_t pos = 0; pos < n; ++pos) {
+      data[pos] = char(1);
+      const sv_value text(std::string_view(data.get(), n));
+      const auto expected = '"' + std::string(pos, 'x') + "\\u0001" + std::string(n - pos - 1, 'x') + '"';
+      std::string appended = "prefix";
+      dump_to(appended, text);
+      CHJSON_CHECK(appended == "prefix" + expected && dump(text) == expected);
+      data[pos] = 'x';
+    }
   }
 }
 
@@ -406,6 +450,18 @@ static void test_arena_trim_and_diagnostics() {
 
   document doc;
   doc.reset();
+  doc.arena().reserve_bytes(1024);
+  (void)doc.arena().allocate(2048, 1);
+  doc.arena().reserve_bytes(doc.arena().bytes_committed() + 4096);
+  // Only the middle block is live. Both reserved blocks still count as capacity.
+  const auto sparse = doc.memory_usage();
+  CHJSON_CHECK(doc.arena().blocks() == 3);
+  CHJSON_CHECK(sparse.arena_used == 2048 && sparse.arena_capacity == doc.arena().bytes_committed());
+  doc.clear();
+  const auto cleared = doc.memory_usage();
+  CHJSON_CHECK(cleared.arena_used == 0 && cleared.arena_capacity == sparse.arena_capacity);
+  CHJSON_CHECK(doc.arena().release_unused_blocks() == sparse.arena_capacity);
+  CHJSON_CHECK(doc.memory_usage().arena_capacity == 0);
   CHJSON_CHECK(!parse_in_situ_into(doc, "[1,2]"));
   std::string large = "[0";
   for (int i = 0; i < 10000; ++i) large += ",1";
@@ -447,6 +503,31 @@ static void test_thread_cache_lifetimes() {
     release_thread_caches();
     CHJSON_CHECK(transferred.root().find("key")->as_string_view() == "value");
     CHJSON_CHECK(!parse_in_situ_into(transferred, "[\"reused\"]"));
+  }
+}
+
+static void test_wide_string_object_dump() {
+  // Exercise the first member, both sides of a staging-buffer flush, and the
+  // final member as transitions from plain strings to the general writer.
+  for (unsigned stop : {0u, 1u, 7u, 8u, 15u, 16u, 63u, 64u}) {
+    for (const char* special : {R"("escaped\nkey":"v")", R"("k":"v\t")",
+                                R"("nested":[{},1])", R"("k":null)"}) {
+      std::string json = "{";
+      for (unsigned i = 0; i < 64; ++i) {
+        if (i) json += ',';
+        if (i == stop) json += special;
+        else {
+          json += '"' + std::string(i % 33, 'k') + R"(":")";
+          json += std::string(i % 2 ? 64 : 0, 'x') + '"';
+        }
+      }
+      json += '}';
+      auto result = parse(json);
+      CHJSON_CHECK(!result.err);
+      std::string out = "prefix";
+      dump_to(out, result.doc.root());
+      CHJSON_CHECK(out == "prefix" + json && dump(result.doc.root()) == json);
+    }
   }
 }
 
@@ -548,6 +629,28 @@ static void test_short_number_grammar() {
 }
 
 static void test_adjacent_readonly_escapes() {
+  for (unsigned count = 0; count <= 17; ++count) {
+    std::string escaped = R"(")";
+    for (unsigned i = 0; i < count; ++i) escaped += i % 3 ? R"(\n)" : R"(\\)";
+    for (const char* suffix : {R"(\u000A\u0041")", R"(\uD83D\uDE00")", "tail\""}) {
+      const auto text = "[\n " + escaped + suffix + ",?]";
+      const auto serial = parse_in_situ(text);
+      CHJSON_CHECK(serial.err && serial.err.offset == text.find('?'));
+      CHJSON_CHECK(serial.err.line == 2 && serial.err.column == text.find('?') - 1);
+      check_modes(escaped + suffix, true);
+    }
+    check_modes(escaped + R"(\z")", false);
+    check_modes(escaped + R"(\uD800\u0041")", false);
+  }
+  std::string run = R"(\u0041\u0000\uD83D\uDE00\u4F60\u0061\u0022)";
+  check_modes('"' + run + '"', true);
+  for (std::size_t i = 0; i < run.size(); ++i) {
+    if (i % 6 < 2) continue;
+    auto invalid = run;
+    invalid[i] = 'G';
+    check_modes('"' + invalid + '"', false);
+    check_modes('"' + run.substr(0, i), false);
+  }
   for (std::size_t n = 0; n <= 33; ++n) {
     const std::string prefix = "{\"" + std::string(n, 'k');
     check_modes(prefix + "\":123456789}", true);
@@ -615,9 +718,214 @@ static void test_adjacent_readonly_escapes() {
   }
 }
 
+// Compact prefixes can end at a malformed token, after a buffer flush, or
+// just before a nested value. Compare all public parsers across those exits.
+static void test_numeric_array_prefixes() {
+  std::string prefix = "[";
+  for (unsigned i = 0; i < 130; ++i)
+    prefix += i % 2 ? "-9223372036854775808," : "9223372036854775807,";
+  // Exercise every scalar/word transition with both signs and keep enough
+  // elements for each parser to reserve its compact-array storage.
+  std::string widths = "[";
+  for (int repeat = 0; repeat < 8; ++repeat) {
+    for (int length = 1; length <= 19; ++length) {
+      const auto digits = "1" + std::string(length - 1, '9');
+      widths += digits + ",-" + digits + ",";
+    }
+  }
+  widths += "0]";
+  check_modes(widths, true);
+  for (const char* tail : {"-0]", "123456789]", "10000000000000000000]",
+                           "1e-9, -0.00]", " [1],true,{\"k\":0}]"}) {
+    check_modes(prefix + tail, true);
+  }
+  for (const char* tail : {"01]", "-]", "+1]", "1.e2]", "1 2]", "]", ""})
+    check_modes(prefix + tail, false);
+  for (std::size_t length : {510u, 511u, 512u, 513u}) {
+    // This raw token may fit at the start of the serializer's staging buffer,
+    // require a flush, or be handled by the ordinary writer.
+    const auto json = prefix + "1." + std::string(length - 2, '0') + ",[0]]";
+    auto r = parse(json);
+    CHJSON_CHECK(!r.err);
+    std::string out = "prefix";
+    dump_to(out, r.doc.root());
+    CHJSON_CHECK(out == "prefix" + json);
+  }
+}
+
+static void test_string_array_prefixes() {
+  std::string prefix = "[";
+  for (int i = 0; i < 40; ++i) {
+    if (i) prefix += ',';
+    prefix += '"';
+    prefix += std::string(30 + i, 'a');
+    if (i % 3 == 0) prefix += R"(\n\"\\)";
+    prefix += '"';
+  }
+  for (const char* tail : {"]", ",\"x\"]", ",{\"nested\":[1]}]", ",[],{},true]"}) {
+    auto json = prefix + tail;
+    check_modes(json, true);
+    auto doc = parse(json);
+    std::string out = "prefix";
+    dump_to(out, doc.doc.root());
+    CHJSON_CHECK(out == "prefix" + json);
+  }
+}
+
+static void test_short_float_rounding() {
+  const int saved = std::fegetround();
+  const int modes[] = {
+    saved,
+#ifdef FE_TONEAREST
+    FE_TONEAREST,
+#endif
+#ifdef FE_DOWNWARD
+    FE_DOWNWARD,
+#endif
+#ifdef FE_UPWARD
+    FE_UPWARD,
+#endif
+#ifdef FE_TOWARDZERO
+    FE_TOWARDZERO,
+#endif
+  };
+  for (const int mode : modes) {
+    if (saved < 0 || std::fesetround(mode) != 0) continue;
+    for (const char* token : {"-0.0", "-0e+3", "1.25", "1.1", "0.0009765625", "-1.2e+3",
+                              "0.00000000001", "1e10", "1e-10", "1e+20", "1e200",
+                              "9007199254e10", "9999999999999.5", "123456789012345.0"}) {
+      auto result = parse(token);
+      CHJSON_CHECK(!result.err && dump(result.doc.root()) == token);
+      const auto expected = detail::parse_double(std::string_view(token));
+      const auto actual = result.doc.root().as_double();
+      CHJSON_CHECK(actual == expected && std::signbit(actual) == std::signbit(expected));
+    }
+  }
+  if (saved >= 0) CHJSON_CHECK(std::fesetround(saved) == 0);
+}
+
+static void test_numeric_array_partitions() {
+  std::string json = "[0.00";
+  for (int i = 1; i <= 150; ++i)
+    json += "," + std::string(i % 13, ' ') + std::to_string(i) + ".25";
+  json += "]";
+  auto expected = parse_view(json);
+  CHJSON_CHECK(!expected.err);
+  for (unsigned workers : {1u, 2u, 3u, 8u, 16u}) {
+    document doc;
+    CHJSON_CHECK(detail::parse_backed_numeric_array(doc, json, 1, json.size() - 1, workers));
+    CHJSON_CHECK(dump(doc.root()) == dump(expected.doc.root()));
+    for (auto bad : {"[1,]", "[1,,2]", "[0.0,1 true]", "[1e+,2]", "[1, ,3]"}) {
+      doc.clear();
+      CHJSON_CHECK(!detail::parse_backed_numeric_array(doc, bad, 1, std::strlen(bad) - 1, workers));
+      CHJSON_CHECK(doc.root().is_null());
+    }
+  }
+  // A single long span can cross every nominal worker boundary.
+  std::string large = "[1.0,2";
+  large.append(32u * 1024u * 1024u, ' ');
+  large += ",3.00,-4]";
+  auto result = parse(large);
+  CHJSON_CHECK(!result.err && dump(result.doc.root()) == "[1.0,2,3.00,-4]");
+}
+
+static void test_numeric_dump_boundaries() {
+  std::string json = "[0";
+  auto add = [&](std::int64_t n) { json += "," + std::to_string(n); };
+  add((std::numeric_limits<std::int64_t>::min)());
+  add((std::numeric_limits<std::int64_t>::max)());
+  std::int64_t power = 1;
+  for (unsigned width = 1; width <= 19; ++width) {
+    for (int delta : {-1, 0, 1}) {
+      add(power + delta);
+      add(-power + delta);
+    }
+    if (width < 19) power *= 10;
+  }
+  std::uint64_t seed = 197;
+  for (int i = 0; i < 512; ++i) {
+    seed = seed * 6364136223846793005ull + 1;
+    const auto magnitude = static_cast<std::int64_t>(seed >> 1);
+    add(i % 2 ? -magnitude : magnitude);
+  }
+  for (unsigned len = 3; len <= 40; ++len) json += ",1." + std::string(len - 2, '0');
+  json += "]";
+  auto doc = parse(json);
+  auto legacy = parse_value(json);
+  CHJSON_CHECK(!doc.err && !legacy.err);
+  std::string out = "prefix";
+  dump_to(out, doc.doc.root());
+  CHJSON_CHECK(out == "prefix" + json);
+  CHJSON_CHECK(dump(legacy.val) == json);
+}
+
+static void test_long_integer_runs() {
+  std::string prefix = "[12345678";
+  for (int i = 0; i < 72; ++i)
+    prefix += i % 2 ? ",-9223372036854775808" : ",9223372036854775807";
+  for (const char* tail : {"]", ",0,-1,23456789]", ",1234567,12345678,123456789]",
+                            ",18446744073709551616]", ",-0.000e+5,{\"n\":0}]"}) {
+    const auto json = prefix + tail;
+    check_modes(json, true);
+    CHJSON_CHECK(dump(parse(json).doc.root()) == json);
+  }
+  for (const char* tail : {",01234567]", ",-]", ",12345678x]", ",1e+]", ","})
+    check_modes(prefix + tail, false);
+}
+
+static void test_parallel_dump_append() {
+  for (const char* text : {"[]", "{}", "[1,{},true,[],3,4,5]",
+                            R"({"a":[],"b":"\n","c":1,"b":{"s":false},"d":2})"}) {
+    auto doc = parse(text);
+    auto legacy = parse_value(text);
+    CHJSON_CHECK(!doc.err && !legacy.err);
+    for (bool pretty : {false, true}) {
+      auto check = [&](const auto& root) {
+        std::string expected = "prefix";
+        dump_to(expected, root, pretty);
+        std::string out;
+        for (int pass = 0; pass < 2; ++pass) {
+          out.assign("prefix");
+          dump_to_mt(out, root, {pretty, 4, 0, 1});
+          CHJSON_CHECK(out == expected);
+        }
+      };
+      check(doc.doc.root());
+      check(legacy.val);
+    }
+  }
+}
+
+static void test_parallel_uneven_strings() {
+  std::string json = "[";
+  for (unsigned i = 0; i < 288; ++i) {
+    if (i) json += ',';
+    json += R"({"key\"":[[],{},{"body":")";
+    json.append(i % 9 == 0 ? 24000 : 1800, 'v');
+    if (i % 3 == 0) json += R"(\n\"\\)";
+    json += R"(","id":)" + std::to_string(i) + "}]}";
+  }
+  json += ']';
+  check_modes(json, true);
+  auto owned = parse_owning_view(json);
+  CHJSON_CHECK(!owned.err);
+  const auto expected = dump(owned.doc.root());
+  json.assign(json.size(), '!');
+  CHJSON_CHECK(dump(owned.doc.root()) == expected);
+}
+
 void test_regressions() {
+  test_numeric_dump_boundaries();
+  test_long_integer_runs();
+  test_parallel_dump_append();
+  test_parallel_uneven_strings();
+  test_string_array_prefixes();
+  test_numeric_array_prefixes();
+  test_numeric_array_partitions();
   test_short_number_grammar();
+  test_short_float_rounding();
   test_adjacent_readonly_escapes();
+  test_wide_string_object_dump();
   test_dump_resume_and_escape_batches();
   test_utf8_and_boundaries();
   test_document_moves_and_reuse();
