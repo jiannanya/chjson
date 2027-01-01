@@ -175,6 +175,20 @@ static void test_original_error_positions() {
   }
 }
 
+static void test_error_after_long_line() {
+  for (std::size_t tail : {0u, 7u, 8u, 9u, 63u, 64u, 65u, 4099u}) {
+    for (std::size_t prefix : {0u, 1u, 7u, 8u, 64u}) {
+      std::string json(prefix, ' ');
+      json += "\r\n";
+      json.append(tail, ' ');
+      json += '?';
+      const auto err = parse_view(json).err;
+      CHJSON_CHECK(err.code == error_code::invalid_value);
+      CHJSON_CHECK(err.offset == json.size() - 1 && err.line == 2 && err.column == tail + 1);
+    }
+  }
+}
+
 static void test_parallel_and_deep_dump() {
   std::string json = "[";
   constexpr int count = 320;
@@ -348,6 +362,48 @@ static void test_bulk_strings_and_flat_arrays() {
   }
 }
 
+static void test_primitive_arrays() {
+  std::string prefix = "[";
+  for (int j = 0; j < 1024; ++j) prefix += "true,false,null,";
+  const std::string literals = prefix + "false]";
+  check_modes(literals, true);
+  for (const char* last : {"null]", "true]", "false]"}) {
+    const auto input = prefix + last;
+    auto parsed = parse_view(input);
+    CHJSON_CHECK(!parsed.err && dump(parsed.doc.root()) == input);
+    check_modes(input + " \t\n", true);
+    for (std::size_t j = prefix.size(); j < input.size(); ++j) {
+      auto bad = input;
+      bad[j] = 'X';
+      check_modes(bad, false);
+    }
+  }
+  check_modes(literals, false, {1, true});
+  check_modes(literals + " trailing", false);
+  check_modes(literals + " trailing", true, {2, false});
+  release_thread_caches();
+  const auto result = parse(literals);
+  CHJSON_CHECK(!result.err && result.doc.root().as_array().size() == 3073);
+  CHJSON_CHECK(result.doc.arena().bytes_used() == 3073 * sizeof(sv_value));
+  CHJSON_CHECK(result.doc.arena().bytes_committed() <= 3073 * sizeof(sv_value) + 1024);
+
+  // Exercise both the fast prefix and the ordinary parser after it stops.
+  const std::string tail = "\n -9223372036854775808,9223372036854775808,0.00,-1.25e+4,"
+                           "1234567890123456789012345678901234567890, true ]";
+  check_modes(prefix + tail, true);
+  auto legacy = parse_value(prefix + tail);
+  CHJSON_CHECK(!legacy.err && legacy.val.as_array().size() == 3078);
+  CHJSON_CHECK(dump(legacy.val) == prefix + "-9223372036854775808,9223372036854775808,0.00,-1.25e+4,"
+                                          "1234567890123456789012345678901234567890,true]");
+  check_modes(prefix + R"({"k":[true,"x"]}])", true);
+  for (const char* ending : {"]", "fals]", "false,]", "00]", "-]", "1.]", "1e+]", "1 2]", "null"}) {
+    const auto text = prefix + "\n " + ending;
+    check_modes(text, false);
+    const auto parsed = parse_value(text);
+    CHJSON_CHECK(parsed.err.line == 2 && parsed.err.offset >= prefix.size() + 2);
+  }
+}
+
 static void test_escape_dump_spans() {
   const char* escapes[] = {"\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
       "\\b", "\\t", "\\n", "\\u000B", "\\f", "\\r", "\\u000E", "\\u000F",
@@ -509,24 +565,26 @@ static void test_thread_cache_lifetimes() {
 static void test_wide_string_object_dump() {
   // Exercise the first member, both sides of a staging-buffer flush, and the
   // final member as transitions from plain strings to the general writer.
-  for (unsigned stop : {0u, 1u, 7u, 8u, 15u, 16u, 63u, 64u}) {
-    for (const char* special : {R"("escaped\nkey":"v")", R"("k":"v\t")",
-                                R"("nested":[{},1])", R"("k":null)"}) {
-      std::string json = "{";
-      for (unsigned i = 0; i < 64; ++i) {
-        if (i) json += ',';
-        if (i == stop) json += special;
-        else {
-          json += '"' + std::string(i % 33, 'k') + R"(":")";
-          json += std::string(i % 2 ? 64 : 0, 'x') + '"';
+  for (unsigned width : {64u, 128u, 129u}) {
+    for (unsigned stop : {0u, 1u, 7u, 8u, 15u, 16u, 63u, 64u}) {
+      for (const char* special : {R"("escaped\nkey":"v")", R"("k":"v\t")",
+                                  R"("nested":[{},1])", R"("k":null)"}) {
+        std::string json = "{";
+        for (unsigned i = 0; i < 64; ++i) {
+          if (i) json += ',';
+          if (i == stop) json += special;
+          else {
+            json += '"' + std::string(i % 33, 'k') + R"(":")";
+            json += std::string(i % 2 ? width : 0, 'x') + '"';
+          }
         }
+        json += '}';
+        auto result = parse(json);
+        CHJSON_CHECK(!result.err);
+        std::string out = "prefix";
+        dump_to(out, result.doc.root());
+        CHJSON_CHECK(out == "prefix" + json && dump(result.doc.root()) == json);
       }
-      json += '}';
-      auto result = parse(json);
-      CHJSON_CHECK(!result.err);
-      std::string out = "prefix";
-      dump_to(out, result.doc.root());
-      CHJSON_CHECK(out == "prefix" + json && dump(result.doc.root()) == json);
     }
   }
 }
@@ -772,6 +830,52 @@ static void test_string_array_prefixes() {
   }
 }
 
+static void check_decimal_array_rounding() {
+  const std::string_view tokens[] = {
+      "-0e-22", "0.1", "3.141592653589793", "1.23456789e-10",
+      "9007199254740992.0", "-9007199254740993e1", "12345678.01234567",
+      "0.000000000000001", "1e-22", "1e+22", "1e+23", "1.2e-003"};
+  constexpr std::size_t count = 144;
+  constexpr std::size_t formats = sizeof(tokens) / sizeof(tokens[0]);
+  std::string json = "[", compact = "[";
+  for (std::size_t i = 0; i < count; ++i) {
+    if (i) {
+      json += ", \t";
+      compact += ',';
+    }
+    // Exercise both a full prefix and a fallback after committed elements.
+    const auto token = i < count / 2 ? tokens[i % 4] : tokens[i % formats];
+    json += token;
+    compact += token;
+    if (i % 3 == 0) json += " \r\n";
+  }
+  json += ']';
+  compact += ']';
+
+  const auto check = [&](const sv_value& root) {
+    const auto array = root.as_array();
+    CHJSON_CHECK(array.size() == count);
+    CHJSON_CHECK(dump(root) == compact);
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto token = i < count / 2 ? tokens[i % 4] : tokens[i % formats];
+      const auto expected = detail::parse_double(token);
+      const auto actual = array[i].as_double();
+      CHJSON_CHECK(actual == expected && std::signbit(actual) == std::signbit(expected));
+    }
+  };
+  const auto eager = parse(json);
+  CHJSON_CHECK(!eager.err);
+  check(eager.doc.root());
+  document backed;
+  CHJSON_CHECK(detail::parse_backed_numeric_array(backed, json, 1, json.size() - 1, 1));
+  check(backed.root());
+
+  const std::string invalid = json.substr(0, json.size() - 1) + ", \n  1e+]";
+  const auto err = parse(invalid).err;
+  CHJSON_CHECK(err.code == error_code::invalid_number);
+  CHJSON_CHECK(err.offset == invalid.size() - 4 && err.column == 3);
+}
+
 static void test_short_float_rounding() {
   const int saved = std::fegetround();
   const int modes[] = {
@@ -800,6 +904,7 @@ static void test_short_float_rounding() {
       const auto actual = result.doc.root().as_double();
       CHJSON_CHECK(actual == expected && std::signbit(actual) == std::signbit(expected));
     }
+    check_decimal_array_rounding();
   }
   if (saved >= 0) CHJSON_CHECK(std::fesetround(saved) == 0);
 }
@@ -856,7 +961,38 @@ static void test_numeric_dump_boundaries() {
   std::string out = "prefix";
   dump_to(out, doc.doc.root());
   CHJSON_CHECK(out == "prefix" + json);
+  for (const unsigned threads : {2u, 3u, 8u}) {
+    out.assign("prefix");
+    dump_to_mt(out, doc.doc.root(), {false, threads, 0, 1});
+    CHJSON_CHECK(out == "prefix" + json);
+  }
   CHJSON_CHECK(dump(legacy.val) == json);
+
+  // Resume the general writer at the first raw token that cannot be buffered.
+  json.pop_back();
+  json += ",1." + std::string(509, '0') + ",1." + std::string(510, '0') + ",{\"x\":[false]},3.0]";
+  legacy = parse_value(json);
+  CHJSON_CHECK(!legacy.err);
+  out = "prefix";
+  dump_to(out, legacy.val);
+  CHJSON_CHECK(out == "prefix" + json);
+  out = "prefix";
+  dump_to_mt(out, legacy.val, {false, 4, 0, 1});
+  CHJSON_CHECK(out == "prefix" + json);
+
+  // Programmatically constructed doubles have no raw token to copy.
+  auto& array = legacy.val.as_array();
+  array[0] = value::number(0.5);
+  json.replace(1, 1, "0.5");
+  CHJSON_CHECK(dump(legacy.val) == json);
+  array[0] = value::integer(0);
+  array[1] = value::number(0.25);
+  json.replace(1, 3, "0");
+  json.replace(3, json.find(',', 3) - 3, "0.25");
+  CHJSON_CHECK(dump(legacy.val) == json);
+  out = "prefix";
+  dump_to_mt(out, legacy.val, {false, 3, 0, 1});
+  CHJSON_CHECK(out == "prefix" + json);
 }
 
 static void test_long_integer_runs() {
@@ -864,6 +1000,8 @@ static void test_long_integer_runs() {
   for (int i = 0; i < 72; ++i)
     prefix += i % 2 ? ",-9223372036854775808" : ",9223372036854775807";
   for (const char* tail : {"]", ",0,-1,23456789]", ",1234567,12345678,123456789]",
+                            ",1234567890123456,12345678901234567,123456789012345678]",
+                            ",-9223372036854775809,9223372036854775808]",
                             ",18446744073709551616]", ",-0.000e+5,{\"n\":0}]"}) {
     const auto json = prefix + tail;
     check_modes(json, true);
@@ -871,6 +1009,193 @@ static void test_long_integer_runs() {
   }
   for (const char* tail : {",01234567]", ",-]", ",12345678x]", ",1e+]", ","})
     check_modes(prefix + tail, false);
+}
+
+static void test_batched_array_output() {
+  // Build the expected layout one element at a time. This also checks the
+  // different floating-point spelling rules of the two pretty writers.
+  auto check = [](const auto& root) {
+    const auto& array = root.as_array();
+    for (bool pretty : {false, true}) {
+      std::string expected = "[";
+      for (std::size_t i = 0; i < array.size(); ++i) {
+        if (i) expected += ',';
+        if (pretty) expected += "\n  ";
+        dump_to(expected, array[i], pretty, pretty ? 2 : 0);
+      }
+      expected += pretty ? "\n]" : "]";
+      CHJSON_CHECK(dump(root, pretty) == expected);
+      for (bool reserve : {false, true}) {
+        std::string out = "prefix";
+        if (reserve) out.reserve(out.size() + expected.size());
+        dump_to(out, root, pretty);
+        CHJSON_CHECK(out == "prefix" + expected);
+      }
+      std::string parallel = "prefix";
+      dump_to_mt(parallel, root, {pretty, 3, 0, 1});
+      CHJSON_CHECK(parallel == "prefix" + expected);
+    }
+  };
+
+  for (int count : {31, 32, 95, 96, 97, 288, 289, 1025}) {
+    for (int kind = 0; kind < 5; ++kind) {
+      std::string text = "[";
+      for (int i = 0; i < count; ++i) {
+        if (i) text += ',';
+        if (kind == 0) text += i % 3 ? (i % 2 ? "true" : "false") : "null";
+        if (kind == 1) text += i % 2 ? "-9223372036854775808" : "1.00e-9";
+        if (kind == 2) text += '"' + std::string(i % 65, 'x') + '"';
+        if (kind == 3) text += i % 2 ? R"("\u0000\n\t\\\"")" : R"("")";
+        if (kind == 4) {
+          // Alternate runs of integers and saved decimal tokens. Include
+          // tokens just below, at and above the compact buffer limit.
+          if (i >= 26 && i <= 29) text += "1." + std::string(508 + i - 26, '0');
+          else text += i % 7 < 3 ? "1.2000e+01" : "-42";
+        }
+      }
+      if (count == 97 || count == 289) text += R"(,{"tail":[-1,false]},"end")";
+      text += ']';
+      const auto dom = parse(text);
+      const auto legacy = parse_value(text);
+      CHJSON_CHECK(!dom.err && !legacy.err);
+      check(dom.doc.root());
+      check(legacy.val);
+    }
+  }
+}
+
+static void test_fixed_string_roots() {
+  for (bool object : {false, true}) {
+    for (unsigned width : {0u, 1u, 7u, 8u, 9u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u}) {
+      std::string text = object ? "{" : "[";
+      std::size_t payload = 0;
+      constexpr unsigned count = 357;
+      for (unsigned j = 0; j < count; ++j) {
+        if (j) text += ',';
+        if (object) {
+          // Include duplicate keys and a short final key with no padding.
+          const auto key = std::string(j % 32, 'k');
+          text += '"' + key + "\":";
+          payload += key.size();
+        }
+        text += '"' + std::string(width, static_cast<char>('a' + j % 26)) + '"';
+        payload += width;
+      }
+      text += object ? '}' : ']';
+      check_modes(text, true, {2, true});
+      check_modes(text, false, {1, true});
+      auto view = parse_view(text);
+      auto owning = parse_owning_view(text);
+      CHJSON_CHECK(!view.err && !owning.err);
+      CHJSON_CHECK(dump(view.doc.root()) == text);
+      if (width <= 128) {
+        const auto bytes = count * (object ? sizeof(sv_member) : sizeof(sv_value));
+        CHJSON_CHECK(view.doc.arena().bytes_used() == bytes);
+        CHJSON_CHECK(owning.doc.arena().bytes_used() == bytes + payload);
+      }
+      const auto expected = text;
+      text.assign(text.size(), '!');
+      CHJSON_CHECK(dump(owning.doc.root()) == expected);
+    }
+  }
+
+  std::string array = "[";
+  for (int i = 0; i < 100; ++i) array += R"("xxxxxxxxxxxxxxxx",)";
+  array += R"("xxxxxxxxxxxxxxxx"])";
+  for (std::size_t offset : {2u, 21u, 500u, 1886u}) {
+    for (char bad : {'\0', '\r', '\\', '"', static_cast<char>(0xff)}) {
+      auto invalid = array;
+      invalid[offset] = bad;
+      check_modes(invalid, false);
+    }
+  }
+  for (const char* token : {R"("abcdefghijklm\nt")", R"("abc\u0020def")", R"("short")", "null", "[true]"}) {
+    auto mixed = array;
+    mixed.replace(19 * 98 + 1, 18, token);
+    check_modes(mixed, true);
+  }
+
+  // Long strings at both ends must not cause a run of short strings
+  // in the middle to be sized like an array of 4 KiB elements.
+  {
+    const std::string large(4096, 'x');
+    std::string input = "[\"" + large + "\",";
+    for (int i = 0; i < 128; ++i) input += R"("a",)";
+    input += '"' + large + "\"]";
+    auto result = parse_view(input);
+    CHJSON_CHECK(!result.err && dump(result.doc.root()) == input);
+    CHJSON_CHECK(result.doc.arena().bytes_committed() <= 130 * sizeof(sv_value) + 1024);
+  }
+
+  // The owning parser copies large payloads across multiple arena blocks.
+  // A non-divisor of the block size exercises the transition and final group.
+  {
+    std::string input = "[";
+    constexpr std::size_t count = 12001;
+    for (std::size_t j = 0; j < count; ++j) {
+      if (j) input += ',';
+      input += '"' + std::string(97, static_cast<char>('a' + j % 26)) + '"';
+    }
+    input += ']';
+    const auto expected = input;
+    auto result = parse_owning_view(input);
+    input.clear();
+    input.shrink_to_fit();
+    CHJSON_CHECK(!result.err && dump(result.doc.root()) == expected);
+    CHJSON_CHECK(result.doc.arena().bytes_used() == count * (sizeof(sv_value) + 97));
+  }
+
+  // Changing sizes must keep values and keys valid across arena reuse.
+  document owned;
+  for (unsigned length : {2u, 128u, 17u, 1u}) {
+    std::string object = "{";
+    for (int i = 0; i < 200; ++i) object += R"("key":")" + std::string(length, 'x') + "\",";
+    object.back() = '}';
+    CHJSON_CHECK(!parse_owning_view_into(owned, object));
+    CHJSON_CHECK(dump(owned.root()) == object);
+    object[object.size() - 4] = '\0';
+    check_modes(object, false);
+  }
+
+  for (unsigned tail = 0; tail <= 64; ++tail) {
+    std::string text(128 + tail, 'x');
+    CHJSON_CHECK(detail::find_first_escape(text) == text.size());
+    for (std::size_t i = 62; i < text.size(); ++i) {
+      text[i] = '\n';
+      CHJSON_CHECK(detail::find_first_escape(text) == i);
+      text[i] = 'x';
+    }
+  }
+}
+
+static void test_plain_string_runs() {
+  std::string prefix = "[";
+  for (int i = 0; i < 300; ++i) {
+    if (i) prefix += " ,\r\n ";
+    prefix += '"' + std::string(i % 33, 's') + '"';
+  }
+  for (const char* suffix : {"]", R"(,"a\nb","\u4e2d",true])", R"(,{"v":[]},null])"}) {
+    const auto text = prefix + suffix;
+    check_modes(text, true);
+    check_modes(text, false, {1, true});
+  }
+  // Large strings take the single-pass path. Check the boundary, plus a
+  // short escaped element following the initial long run.
+  for (unsigned width : {2047u, 2048u, 2049u}) {
+    std::string large = "[";
+    for (int i = 0; i < 150; ++i) large += '"' + std::string(width, 'x') + "\",";
+    large += R"("a\nb",null])";
+    check_modes(large, true);
+  }
+  const auto text = prefix + "] trailing";
+  auto parsed = parse_value(text, {2, false});
+  CHJSON_CHECK(!parsed.err && parsed.val.as_array().size() == 300);
+  for (const char* suffix : {",", ",]", R"(,"bad\q"])", R"(,"missing)", R"( "no comma"])"}) {
+    const auto invalid = prefix + suffix;
+    const auto err = parse_value(invalid).err;
+    const auto reference = parse_view(invalid).err;
+    CHJSON_CHECK(err && err.code == reference.code && err.offset == reference.offset);
+  }
 }
 
 static void test_parallel_dump_append() {
@@ -896,6 +1221,97 @@ static void test_parallel_dump_append() {
   }
 }
 
+static void test_escaped_storage() {
+  std::string raw = "\"", decoded;
+  for (int j = 0; j < 512; ++j) {
+    raw += R"(\u0000\u0041\u03bb\uD83D\uDE03)";
+    decoded.append("\0A\xCE\xBB\xF0\x9F\x98\x83", 8);
+  }
+  raw += '"';
+  release_thread_caches();
+  view_document view;
+  document owned;
+  for (int pass = 0; pass < 3; ++pass) {
+    CHJSON_CHECK(!parse_view_into(view, raw));
+    CHJSON_CHECK(!parse_owning_view_into(owned, raw));
+    CHJSON_CHECK(view.root().as_string_view() == decoded);
+    CHJSON_CHECK(owned.root().as_string_view() == decoded);
+    CHJSON_CHECK(view.arena().bytes_used() == decoded.size());
+    CHJSON_CHECK(owned.arena().bytes_used() == decoded.size());
+  }
+  // The next allocation can start immediately after the decoded bytes.
+  check_modes("[" + raw + "," + raw + ",{\"k\":" + raw + "}]", true);
+}
+
+static void test_parallel_span_decoding() {
+  std::string input = "[\n";
+  const std::string body(4608, 'x');
+  for (int j = 0; j < 256; ++j) {
+    if (j) input += ",\n";
+    input += R"("a\n)" + body + R"(\u0000\uD83D\uDE03\\\"")";
+  }
+  input += ']';
+  const std::string original = input;
+  release_thread_caches();
+  // Seed the thread cache with several blocks too small for the root.
+  {
+    document warm;
+    for (int i = 0; i < 4; ++i) warm.arena().reserve_bytes(warm.arena().bytes_committed() + 1);
+  }
+  auto result = parse(input);
+  CHJSON_CHECK(!result.err && input == original);
+  const auto usage = result.doc.memory_usage();
+  CHJSON_CHECK(usage.parallel_capacity == 0 && usage.parallel_resource_bytes == 0);
+  const bool parallel = detail::effective_threads(0) > 1 && input.size() >= CHJSON_PARSE_MT_MIN_BYTES &&
+                        CHJSON_PARSE_MT_MIN_SPANS <= 256 && input.size() / 256 >= CHJSON_PARSE_MT_MIN_AVG_SPAN_BYTES;
+  if (parallel) CHJSON_CHECK(result.doc.arena().blocks() == 1);
+  {
+    document moved = std::move(result.doc);
+    const auto expected = "a\n" + body + std::string("\0\xF0\x9F\x98\x83\\\"", 7);
+    CHJSON_CHECK(moved.root().as_array().size() == 256);
+    for (const auto& item : moved.root().as_array()) CHJSON_CHECK(item.as_string_view() == expected);
+    CHJSON_CHECK(!dump(moved.root()).empty());
+  }
+  if (parallel) {
+    // The next serial parse must not inherit the parallel root allocation.
+    const auto scalar = parse("0");
+    CHJSON_CHECK(!scalar.err && scalar.doc.arena().blocks() == 0);
+  }
+
+  // Newlines introduced by earlier escapes do not change source positions.
+  const auto bad = input.rfind("\\u0000") + 1;
+  input[bad] = 'q';
+  const auto failed = parse(input);
+  CHJSON_CHECK(failed.err.code == error_code::invalid_escape && failed.err.offset == bad);
+  CHJSON_CHECK(failed.err.line == 257 && failed.err.column == bad - input.rfind('\n'));
+
+  // An escaped root key and its value occupy different ranges of a member.
+  std::string object = "{";
+  for (int j = 0; j < 256; ++j) {
+    if (j) object += ',';
+    object += "\"k\\t" + std::to_string(j) + "\":\"\\n" + body + "\"";
+  }
+  object += '}';
+  auto parsed = parse(object);
+  CHJSON_CHECK(!parsed.err);
+  const auto* last = parsed.doc.root().find("k\t255");
+  CHJSON_CHECK(last && last->as_string_view() == "\n" + body);
+
+  // The span scan can finish before deciding to use the serial parser.
+  const std::string huge(550000, 'v');
+  const auto array = " \n[\"" + huge + "\",\"\\n" + huge + "\"]";
+  release_thread_caches();
+  auto few = parse(array + " extra", {2, false});
+  CHJSON_CHECK(!few.err && few.doc.root().as_array().size() == 2);
+  CHJSON_CHECK(few.doc.root().as_array()[1].as_string_view() == "\n" + huge);
+  CHJSON_CHECK(parse(array, {1, true}).err.code == error_code::nesting_too_deep);
+  CHJSON_CHECK(parse(array + " extra").err.code == error_code::trailing_characters);
+  if (detail::effective_threads(0) > 1 && array.size() >= CHJSON_PARSE_MT_MIN_BYTES &&
+      CHJSON_PARSE_MT_MIN_SPANS > 2 && array.size() / 2 >= CHJSON_PARSE_MT_MIN_AVG_SPAN_BYTES) {
+    CHJSON_CHECK(few.doc.arena().bytes_used() == 2 * sizeof(sv_value));
+  }
+}
+
 static void test_parallel_uneven_strings() {
   std::string json = "[";
   for (unsigned i = 0; i < 288; ++i) {
@@ -915,9 +1331,15 @@ static void test_parallel_uneven_strings() {
 }
 
 void test_regressions() {
+  test_primitive_arrays();
   test_numeric_dump_boundaries();
   test_long_integer_runs();
+  test_batched_array_output();
+  test_plain_string_runs();
+  test_fixed_string_roots();
   test_parallel_dump_append();
+  test_escaped_storage();
+  test_parallel_span_decoding();
   test_parallel_uneven_strings();
   test_string_array_prefixes();
   test_numeric_array_prefixes();
@@ -932,6 +1354,7 @@ void test_regressions() {
   test_memory_and_capacity();
   test_numeric_modes_and_locale();
   test_original_error_positions();
+  test_error_after_long_line();
   test_parallel_and_deep_dump();
   test_bulk_strings_and_flat_arrays();
   test_escape_dump_spans();

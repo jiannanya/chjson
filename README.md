@@ -124,7 +124,7 @@ What it does:
   - Numbers are parsed eagerly into `int64_t` / `double`.
   - For non-integer numbers, `chjson` preserves the original raw token for exact round-trip dumping. To do that efficiently, the parser may allocate + copy the full input **once** into the arena on-demand and store number token views into that backing.
   - For very large float-heavy inputs, `parse()` may prefer keeping a backing buffer (so number tokens can be views into the single buffer copy).
-- For large top-level arrays/objects, `parse()` may use a multithreaded path (see [Configuration macros](#configuration-macros)).
+- For large top-level arrays/objects, `parse()` may use a multithreaded path (see [Configuration macros](#configuration-macros)). Each worker decodes escapes in its own range of the document’s private copy. The caller’s input remains unchanged. Keep the source separately if you need its original spelling.
 
 ### In-situ parse: `parse_in_situ()`
 
@@ -459,14 +459,22 @@ ctest --test-dir build/release -C Release --output-on-failure
 
 For GCC/Clang on Linux, add `-DCHJSON_ENABLE_SANITIZERS=ON` in a separate Debug build. Tests cover every parse mode, UTF-8 boundaries, document moves, depth limits, raw number preservation, allocation failure injection, deep dumps, worker exceptions, deterministic round trips, and input mutations. The isolated OOM test disables MSVC iterator proxies because those debug-only STL allocations can occur inside `noexcept` operations.
 
-The benchmark accepts `count iterations runs workload [string_length]`. Workloads are `objects` (default), `integers`, `long_integers`, `floats`, `strings`, `escaped_strings`, `dense_escapes`, `utf8_strings`, `empty`, `scalar`, `scalar:<JSON>`, `late_nested_array`, and `late_nested_object`. The last two detect repeated serialization when the shallow path encounters a nested value near the end. Timings use the median of repeated runs; cold arena storage and reused arena storage are reported separately from throughput. Current headers also report cold input and parallel storage capacities. These figures are not process RSS or total memory. `dump(dom)` creates a fresh output string and may select automatic parallel dumping; `dump(reuse)` calls serial `dump_to()` with a reused output buffer to isolate serialization from fresh output allocation. `parse(view_reuse)` and `parse(owning_view_reuse)` measure the read-only APIs with reusable documents.
+The benchmark accepts `count iterations runs workload [string_length [--value]]`. Pass `--value` to time `parse_value`, compact serialization for `value` and pretty output for both DOMs. This also reports the outer array or object capacity in bytes.
+
+Workloads include `objects` (default), `integers`, `long_integers`, `floats`, `booleans`, `nulls`, `strings`, `string_object`, `variable_strings`, `last_escape`, `uneven_strings`, `escaped_strings`, `dense_escapes`, `utf8_strings`, `empty`, `scalar`, `scalar:<JSON>`, `late_nested_array`, and `late_nested_object`. The last two detect repeated serialization when the shallow path encounters a nested value near the end.
+
+Timings use the median of repeated runs. The benchmark reports cold and reused arena storage separately from throughput. The benchmark also reports the arena capacity of both read-only parsers, the first compact output string capacity, and cold input and parallel storage capacities on current headers. These figures exclude other process memory.
+
+`dump(dom)` creates a fresh output string and may select automatic parallel dumping. `dump(reuse)` calls serial `dump_to()` with a reused output buffer to isolate serialization from fresh output allocation. `parse(view_reuse)` and `parse(owning_view_reuse)` measure the read-only APIs with reusable documents.
 
 ```sh
 ./build/release/chjson_bench 20000 500 7 floats
+./build/release/chjson_bench 2000 300 7 strings 8 --value
+./build/release/chjson_bench 2048 200 7 string_object 32 --value
 python benchmark/compare_baseline.py --baseline /path/to/baseline/chjson_bench --candidate /path/to/new/chjson_bench --output benchmark-results.json
 ```
 
-Both comparison executables must contain the same benchmark source and use the same compiler, runtime library, and optimization flags. Set `-DCHJSON_BASELINE_INCLUDE=/path/to/old/include` to build `chjson_baseline_bench` alongside the current benchmark with matching flags. The comparison script records process failures as well as successful measurements. Use `--samples 3` to alternate multiple independent process pairs and take their median, `--extended` for Unicode, escapes, mixed records, mixed numeric tokens and larger MT payloads, `--short-scalars` for zero, signed integers, digit-length boundaries, floats, literals and short strings, and optionally `--affinity-mask` to keep both processes on the same available logical CPUs. Repeat `--case NAME` to select specific workloads.
+Both comparison executables must contain the same benchmark source and use the same compiler, runtime library, and optimization flags. Set `-DCHJSON_BASELINE_INCLUDE=/path/to/old/include` to build `chjson_baseline_bench` alongside the current benchmark with matching flags. The comparison script records process failures as well as successful measurements. Use `--samples 3` to alternate multiple independent process pairs and take their median, `--extended` for Unicode, escapes, mixed records, mixed numeric tokens and larger MT payloads, `--arrays` for numeric, literal and string arrays with short, medium and uneven string lengths, `--string-roots` for wide objects, fixed and variable widths, a late escape and 4 KiB strings, `--short-scalars` for zero, signed integers, digit-length boundaries, floats, literals and short strings, and optionally `--affinity-mask` to keep both processes on the same available logical CPUs. Repeat `--case NAME` to select specific workloads.
 
 The [performance report](benchmark/PERFORMANCE.md) records the measured changes and reproduction commands. All fast paths use C++17 integer arithmetic and bounded `memcpy` loads, without ISA intrinsics, inline assembly, native CPU flags, or an input-padding requirement. Big-endian scan masks and digit conversion have explicit differential tests, and known arena resources retain in-place growth with RTTI disabled. CI is configured for GCC/Clang on Linux, Clang on macOS, MSVC on Windows, Linux 32-bit builds, and ASan/UBSan; see [the workflow](.github/workflows/ci.yml).
 

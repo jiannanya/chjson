@@ -70,12 +70,13 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
     out += "[1,{\"nested\":true}]]";
     return out;
   }
-  if (mode == "late_nested_object") {
+  if (mode == "late_nested_object" || mode == "string_object") {
     std::string out = "{";
     for (std::size_t i = 0; i < count; ++i) {
       if (i) out += ',';
       out += '"' + std::to_string(i) + "\":\"" + std::string(str_len, 'x') + '"';
     }
+    if (mode == "string_object") return out + '}';
     if (count) out += ',';
     out += "\"nested\":[1,{\"ok\":true}]}";
     return out;
@@ -87,6 +88,21 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
   for (std::size_t i = 0; i < count; ++i) {
     if (i) out += ',';
     if (mode == "integers") out += std::to_string(i);
+    else if (mode == "booleans") out += i % 2 ? "true" : "false";
+    else if (mode == "nulls") out += "null";
+    else if (mode == "variable_strings") {
+      out += '"' + std::string((i * 17u) % (str_len ? str_len : 1), 'x') + '"';
+    }
+    else if (mode == "last_escape") {
+      out += '"' + std::string(str_len, 'x');
+      if (i + 2 == count) out += "\\n";
+      out += '"';
+    }
+    else if (mode == "uneven_strings") {
+      out += '"';
+      for (unsigned j = 0; j < (i % 16 ? 1u : 8u); ++j) out.append(str_len, 'x');
+      out += '"';
+    }
     else if (mode == "long_integers") out += i % 2 ? "-9223372036854775808" : "123456789012345678";
     else if (mode == "floats") out += (i % 2) ? "3.141592653589793" : "1.23456789e-10";
     else if (mode == "strings") out += '"' + std::string(str_len, 'x') + '"';
@@ -128,7 +144,7 @@ std::string make_workload(std::string_view mode, std::size_t count, std::size_t 
       out += R"(\n\u0041)" "\xE4\xB8\xAD\xF0\x9F\x8C\x8D" R"(", "empty" : {}} })";
     }
     else if (mode == "empty") out += "{\"a\":[],\"b\":{}}";
-    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, strings, escaped_strings, dense_escapes, utf8_strings, bmp_strings, unicode_escapes, mixed_utf8, mixed_records, mixed_numbers, empty, scalar, or scalar:<JSON>");
+    else throw std::invalid_argument("unknown workload; use objects, late_nested_array, late_nested_object, integers, long_integers, floats, booleans, nulls, strings, string_object, variable_strings, last_escape, uneven_strings, escaped_strings, dense_escapes, utf8_strings, bmp_strings, unicode_escapes, mixed_utf8, mixed_records, mixed_numbers, empty, scalar, or scalar:<JSON>");
   }
   out += ']';
   return out;
@@ -224,7 +240,7 @@ bench_result bench_dump_dom(std::string_view json, std::size_t iters) {
 }
 
 template<bool Owning>
-bench_result bench_parse_readonly(std::string_view json, std::size_t iters) {
+bench_result bench_parse_readonly(std::string_view json, std::size_t iters, std::size_t* capacity = nullptr) {
   std::conditional_t<Owning, chjson::document, chjson::view_document> doc;
   const auto t0 = clock_type::now();
   for (std::size_t i = 0; i < iters; ++i) {
@@ -234,7 +250,9 @@ bench_result bench_parse_readonly(std::string_view json, std::size_t iters) {
     if (err) throw std::runtime_error("benchmark input did not parse");
     do_not_optimize(doc.root().type());
   }
-  return {std::chrono::duration<double>(clock_type::now() - t0).count(), json.size() * iters};
+  const auto elapsed = clock_type::now() - t0;
+  if (capacity) *capacity = doc.arena().bytes_committed();
+  return {std::chrono::duration<double>(elapsed).count(), json.size() * iters};
 }
 
 bench_result bench_dump_reuse(std::string_view json, std::size_t iters) {
@@ -334,7 +352,7 @@ int main(int argc, char** argv) {
 
   // A fresh thread has no inherited parse caches. Measure cold document storage
   // separately from the reused arena below; neither is process RSS.
-  std::size_t cold_used = 0, cold_committed = 0;
+  std::size_t cold_used = 0, cold_committed = 0, cold_dump_capacity = 0;
   memory_counts memory;
   std::thread measure([&] {
     auto parsed = chjson::parse(payload);
@@ -342,9 +360,11 @@ int main(int argc, char** argv) {
     cold_used = parsed.doc.arena().bytes_used();
     cold_committed = parsed.doc.arena().bytes_committed();
     memory = collect_memory(parsed.doc, 0);
+    cold_dump_capacity = chjson::dump(parsed.doc.root()).capacity();
   });
   measure.join();
   std::cout << "cold arena used bytes: " << cold_used << ", committed bytes: " << cold_committed << '\n';
+  std::cout << "cold dump capacity bytes: " << cold_dump_capacity << '\n';
   if (memory.available)
     std::cout << "cold input capacity: " << memory.input << ", parallel capacity: " << memory.parallel
               << ", parallel resource bytes: " << memory.resources << '\n';
@@ -372,10 +392,18 @@ int main(int argc, char** argv) {
 
   print_mbps("dump(dom)", run_median(runs, [&] { return bench_dump_dom(payload, iters); }));
   print_mbps("dump(reuse)", run_median(runs, [&] { return bench_dump_reuse(payload, iters); }));
-  print_mbps("parse(view_reuse)", run_median(runs, [&] { return bench_parse_readonly<false>(payload, iters); }));
-  print_mbps("parse(owning_view_reuse)", run_median(runs, [&] { return bench_parse_readonly<true>(payload, iters); }));
+  std::size_t view_capacity = 0, owning_capacity = 0;
+  print_mbps("parse(view_reuse)", run_median(runs, [&] {
+    return bench_parse_readonly<false>(payload, iters, &view_capacity);
+  }));
+  print_mbps("parse(owning_view_reuse)", run_median(runs, [&] {
+    return bench_parse_readonly<true>(payload, iters, &owning_capacity);
+  }));
+  std::cout << "view arena capacity bytes: " << view_capacity
+            << ", owning view arena capacity bytes: " << owning_capacity << '\n';
 
-  if (mode == "mixed_records" || mode == "mixed_utf8") {
+  const bool mixed = mode == "mixed_records" || mode == "mixed_utf8";
+  if (mixed || (argc >= 7 && std::string_view(argv[6]) == "--value")) {
     print_mbps("parse(value)", run_median(runs, [&] {
       const auto start = clock_type::now();
       for (std::size_t i = 0; i < iters; ++i) {
@@ -386,6 +414,10 @@ int main(int argc, char** argv) {
       return bench_result{std::chrono::duration<double>(clock_type::now() - start).count(), payload.size() * iters};
     }));
     const auto parsed = chjson::parse_value(payload);
+    if (parsed.val.is_array())
+      std::cout << "value array capacity bytes: " << parsed.val.as_array().capacity() * sizeof(chjson::value) << '\n';
+    if (parsed.val.is_object())
+      std::cout << "value object capacity bytes: " << parsed.val.as_object().capacity() * sizeof(chjson::value::object::value_type) << '\n';
     const auto doc = chjson::parse(payload);
     auto measure_dump = [&](const auto& root, bool pretty) {
       std::string out;

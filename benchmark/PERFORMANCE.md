@@ -4,6 +4,632 @@ The public API and C++17 requirement are unchanged. The changes use bounded load
 unsigned integer arithmetic and standard library facilities; they require neither
 CPU-specific flags nor padded input.
 
+## December 13, 2026 fixed-width string roots and output tails
+
+This pass starts at the preceding array writer revision, SHA-256
+`4517e913b8cdc02fa0f6ec563fb5d71107fce7adc867c8bed699bd949f0f349b`.
+The new header has SHA-256
+`abbdda7d6022d691d36de0dcbaa24d2e57c0afffb9158e1ea72c9e12c6969409`.
+The public API, document layouts, C++17 requirement and chfloat source are unchanged.
+
+For compact top-level arrays and objects of at least 1 KiB, the parser
+checks for plain ASCII string values of equal width up to 128 bytes.
+Object keys can vary in length up to 31 bytes. The parser validates the
+entire layout before allocating. It then knows both the element count
+and how much character storage an owning view needs. Inputs that fail a
+check retain the original parser's handling of whitespace, UTF-8,
+escapes, nested values and error locations. Long arrays whose first
+string exceeds the 4 KiB sizing probe use a sample near the end and
+three 1 KiB interior windows to avoid reserving a slot per 64 input bytes.
+The interior samples catch short strings between two long ones. This
+heuristic only influences allocation and can miss irregular distributions.
+
+For compact arrays of booleans and nulls, the sizing pass already
+validates each literal and its separator. When all slots fit, the parser
+now reads just the first character per element to choose the value and
+advance to the next token. Mixed arrays, incomplete runs and capped
+reserves keep the general parsing path.
+
+The writer can check a 16–63 byte remainder with one overlapping 64-byte
+block when all preceding blocks are clean. Every byte loaded is within
+the current string. An escape still takes the ordinary position search.
+Pretty boolean runs now use an eight-byte store and a trailing byte
+that only counts toward output for false. This removed a slowdown
+in x86_64 value serialization under Rosetta.
+
+### Reproduction
+
+Build both executables with the same updated driver. These measurements
+used Apple Clang on an M4 Max with `-std=gnu++17 -O3 -DNDEBUG`.
+
+```sh
+python3 benchmark/compare_baseline.py --baseline ./before --candidate ./after \
+  --extended --short-scalars --arrays --string-roots --runs 1 --samples 2 \
+  --output comparison.json
+```
+
+### Throughput
+
+Ratios above 1 indicate higher throughput. The two wall-clock samples
+alternate executable order. For a second measurement, the same driver
+used process CPU time, including worker threads, with reduced iteration
+counts and one warm-up per operation. The candidate and two separately
+compiled copies of the baseline ran in all six orders twice in the same
+process. Each CPU ratio is the median of 12 candidate throughputs divided
+by the geometric mean of that round's two baseline throughputs. The table
+uses equal-weight geometric means across operations. Other workloads
+ran on the host during testing, so individual wall times can vary widely.
+
+| Release build | Previous 270, CPU | All 320, CPU | Previous 270, wall | All 320, wall | All 320, CPU control |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ARM64 | 1.039× | 1.049× | 1.059× | 1.064× | 0.998× |
+| x86_64 under Rosetta | 1.045× | 1.051× | 1.038× | 1.046× | 0.993× |
+| ARM64 with chfloat | 1.036× | 1.046× | 1.032× | 1.042× | 0.998× |
+
+The median across individual ARM64 operations was 1.003×.
+The largest gains were concentrated in string containers. Selected ARM64
+process CPU ratios follow.
+
+| Input | DOM | In situ | View, reused | Owning view, reused | Value |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8-byte strings | 2.889× | 3.274× | 2.667× | 2.057× | 1.273× |
+| 24-byte strings | 2.171× | 2.174× | 2.472× | 1.951× | 1.129× |
+| 64-byte strings | 1.928× | 1.892× | 2.162× | 1.623× | 1.182× |
+| 2,048-member object | 1.444× | 1.368× | 1.403× | 1.523× | 1.465× |
+| Booleans | 1.294× | 1.193× | 1.221× | 1.182× | 1.108× |
+| Nulls | 1.351× | 1.190× | 1.095× | 1.128× | 1.028× |
+| 4,096-byte strings | 0.979× | 0.992× | 0.993× | 0.993× | 0.996× |
+| Variable widths | 1.019× | 0.994× | 1.020× | 0.978× | 1.018× |
+| Late escape | 0.998× | 0.923× | 1.073× | 0.989× | 1.000× |
+| Mixed records | 0.960× | 0.964× | 1.026× | 1.001× | 0.980× |
+
+ARM64 mixed UTF-8 serialization with a reused buffer measured 1.147×.
+A separate 24-round run measured 1.155×. For the x86_64 pretty boolean
+value writer the full run measured 1.248×, and an isolated executable
+with unused functions stripped measured 1.095× over 18 rounds.
+
+The additional 24-round run covered 121 operations, including every
+CPU ratio below 0.96×. It did not replace the original observations.
+Some results depended on the executable. ARM64 pretty value output for
+8-byte strings measured 0.908× twice in the shared-library test, 0.998×
+in an isolated executable and 1.038× in the wall-time comparison.
+The same isolated check gave 0.980× for 24-byte strings and 0.968× for
+a late escape. ARM64 in-situ parsing of 256-byte strings measured 0.959×
+in both shared-library runs and 0.979× in isolation. The late-escape
+in-situ parser recovered to 0.997× on the longer run. In-situ parsing of
+the scalar 123 measured 0.953× in isolation, 0.988× on the longer run
+and 1.031× in the original CPU test. These results leave some small
+regressions possible. None of the averages guarantees a gain per input.
+
+### Memory
+
+Across the three builds, 96 of the 1,311 recorded byte counts decreased
+and the rest stayed the same. These include arena usage, allocated
+capacity, input buffers and output storage. Peak RSS is reported separately.
+
+The table shows native ARM64 arena capacity in bytes for fresh documents.
+The arena excludes the input buffer. The wide object has decimal keys
+and 32-byte values.
+
+| Input | Parser | Before | After |
+| --- | --- | ---: | ---: |
+| 2,000 strings of 24 bytes | `parse` | 162,003 | 48,000 |
+| 2,000 strings of 24 bytes | `parse_view` | 141,680 | 48,000 |
+| 2,000 strings of 24 bytes | `parse_owning_view` | 303,600 | 96,000 |
+| 2,048-member object | `parse_view` | 261,120 | 81,920 |
+| 2,048-member object | `parse_owning_view` | 523,264 | 154,538 |
+| 128 strings of 4,096 bytes | `parse` | 1,574,019 | 3,072 |
+| 512 uneven strings | `parse_view` | 1,131,080 | 17,648 |
+
+Each RSS sample started a fresh process, generated compact input and kept
+the input and parsed document alive until the macOS `getrusage` reading.
+The table gives the median peak RSS across 12 alternating process pairs.
+
+| Input | Parser | Before (MiB) | After (MiB) |
+| --- | --- | ---: | ---: |
+| 500,000 strings of 8 bytes | `parse_view` | 35.92 | 24.30 |
+| 500,000 strings of 8 bytes | `parse_owning_view` | 54.17 | 28.11 |
+| 100,000 strings of 24 bytes | `parse_owning_view` | 16.42 | 11.75 |
+| 100,000 strings of 64 bytes | `parse_owning_view` | 23.19 | 23.19 |
+| 100,000-member object | `parse_view` | 21.23 | 15.83 |
+| 100,000-member object | `parse_owning_view` | 29.27 | 23.19 |
+
+A single contiguous allocation increased peak RSS by about 2.2 MiB for
+100,000 strings of 64 bytes when the input grew dynamically. Reserving
+the input in advance removed the difference. The retained owning parser
+copies large arrays of wider strings in groups so the allocator can reuse
+smaller regions. The native benchmark executable grew from 299,240 to
+318,192 bytes, including one additional 16 KiB text page.
+
+One of 21 peak RSS medians rose. For 512 uneven strings in an owning
+view it grew from 11.562 to 11.594 MiB (32 KiB, about 0.3%) despite
+the arena capacity dropping from 7,917,560 to 4,500,240 bytes.
+Arena capacity and process RSS measure different costs.
+
+### Validation and stopping point
+
+All seven CTest targets passed in native ARM64 Release, x86_64 Release
+under Rosetta, ARM64 Release with chfloat and ARM64 ASan plus UBSan.
+The three Release builds each matched the starting revision on 24,199
+inputs. Native comparisons also covered 3,600 array cases, 9,600
+string-container cases and 4,099 compact literal cases, including
+the 2,097,152-slot reserve limit and both adjacent counts. Cases covered
+changed widths, repeated keys, malformed input, escapes, depth limits,
+reused documents and output after
+overwriting the input of an owning parser.
+
+The variable-width two-pass implementation spent too much time locating
+the same delimiters again. Extending the fixed-width probe to 4 KiB
+slowed long-string arrays by about 20%. Moving the probe into each
+container parser also kept it out of the short scalar path.
+An extra full sizing pass for long strings reduced throughput by
+26–43% in affected cases. The bounded sampling version avoided both
+that scan and excess allocation on 28 combinations of middle width
+and length, checked across three parsers. The remaining
+measurements bound these conclusions to the workloads and builds tested.
+
+## December 13, 2026 array parsing and serialization
+
+The baseline is the previous working header, SHA-256
+`62f65c53affba911f8a3418616de62d726fc63c1de4438d06140adbdf686c6bd`.
+Both binaries use the current benchmark driver compiled with
+`-std=gnu++17 -O3 -DNDEBUG` on an Apple M4 Max. No chfloat code was changed.
+
+`parse_value` counts a run of plain ASCII strings, remembers a common
+length when possible and constructs each string directly in the vector.
+An escape, non-ASCII byte or type change returns control to the general
+parser at the first unconsumed token. When the old reserve estimate would
+reach 4,096 elements and the input starts with at least 2 KiB of plain
+string content, the parser uses one pass and picks an initial power of
+two between 128 and 4,096 slots based on input length. Reading the full
+input twice cost about 20% on uneven long strings.
+
+Compact and pretty writers batch runs of literals, short strings and
+numbers into bounded stack buffers. The compact DOM writer alternates
+between integer runs and runs of preserved number tokens. It copies the
+original decimal spelling without a conversion. A run can end in the
+middle of an array or parallel chunk. The next element uses the ordinary writer,
+including its existing number formatting and indentation rules.
+The cold reserve calculation counts separators and indentation and
+preserves the 16 MiB limit on initial estimates. In particular, an empty
+output buffer passed to compact numeric `dump_to` avoids an extra measuring
+pass. Extending the string sizing scan to 4 KiB slowed cold serialization
+of long strings, so the scan stops at strings longer than 64 bytes.
+
+### Throughput
+
+Rebuild the baseline and candidate with the same driver, then run
+
+```sh
+python3 benchmark/compare_baseline.py --baseline ./before --candidate ./after \
+  --extended --short-scalars --arrays --runs 1 --samples 2 --output comparison.json
+```
+
+The comparison alternates the process order. For each operation the
+report uses the median paired throughput ratio. Every operation has equal
+weight in the geometric mean. The first column of results uses just the operations
+shared with the previous suite. The expanded suite gives more weight to
+the newly optimized array paths. Neither mean predicts a specific workload.
+
+| Release build | Previous 224 operations | Expanded 270 operations |
+| --- | ---: | ---: |
+| ARM64 | 1.053× | 1.220× |
+| x86_64 under Rosetta | 1.155× | 1.335× |
+| ARM64 with unchanged chfloat | 1.068× | 1.270× |
+
+The three builds covered 37 workloads each. No recorded capacity increased.
+These wall-clock numbers varied substantially under load, particularly
+under Rosetta. For ARM64 the median of the 224 individual ratios was
+1.002×. Most of the gain came from a subset of array operations.
+
+For a separate CPU cost comparison, three shared libraries ran in the
+same process, two built from the baseline and one from the candidate.
+The timer used `CLOCK_PROCESS_CPUTIME_ID`, including worker threads.
+Each operation ran in all six library orders after warming up. Within each
+round the candidate throughput per CPU second was divided by the geometric
+mean of the two baseline throughputs. The following tables use the median
+of those six ratios per operation.
+
+| CPU throughput | Previous 224, geometric mean | Expanded 270, geometric mean | Expanded 270, median |
+| --- | ---: | ---: | ---: |
+| ARM64 | 1.053× | 1.201× | 1.002× |
+| x86_64 under Rosetta | 1.058× | 1.231× | 1.003× |
+| ARM64 with unchanged chfloat | 1.048× | 1.197× | 1.003× |
+
+| ARM64 array | `parse(value)` | `dump(reuse)` | `dump(dom_pretty)` |
+| --- | ---: | ---: | ---: |
+| Integers | 1.007× | 1.135× | 4.824× |
+| Floats | 1.003× | 1.348× | 5.033× |
+| Mixed numbers | 1.016× | 1.040× | 3.943× |
+| Booleans | 1.051× | 10.863× | 10.720× |
+| Nulls | 1.000× | 9.732× | 15.596× |
+| Strings of 8 bytes | 1.616× | 5.201× | 5.388× |
+| Strings of 24 bytes | 1.296× | 3.221× | 3.829× |
+| Strings of 256 bytes | 1.182× | 0.999× | 0.988× |
+| Uneven strings | 1.003× | 0.997× | 1.016× |
+
+### Follow-up checks
+
+CPU ratios below 0.96 received 18 additional rounds. Several large
+differences depended on how the program was compiled. For example, the
+short-string read-only parser with chfloat measured 0.910× in a multi-mode
+executable. In a dedicated executable its machine code matched the
+baseline and the CPU ratio was 0.992× over 24 rounds. Under Rosetta,
+pretty output for 256-byte strings measured 0.956× in the multi-mode
+executable and 0.993× in isolation.
+
+Small losses remain possible. On ARM64 the dedicated compact writer for
+mixed UTF-8 measured 0.973× in CPU throughput over 24 rounds, compared
+with 1.096× over 18 rounds in the multi-mode executable. Compact output
+for mixed records using `value` measured 0.983× and 0.997× respectively.
+These results do not establish a speedup for every workload or binary.
+
+The last three numeric loop variants were within 0.1 percentage point
+of one another on native compact integer output. Optimizing the initial
+integer run alone reached 1.30× there but lost most of the float speedup.
+Switching between runs retained gains for all three numeric arrays in
+the isolated tests. Further changes to the loop exit checks gave no
+consistent improvement across both instruction sets.
+
+### Storage
+
+The table lists capacities in bytes for native ARM64. Cold output means
+the first compact `dump` on a new thread. Worker storage is the sum of
+four retained chunk string capacities after `dump_to_mt` with four workers,
+excluding the joined output. The vector rows exclude string payloads.
+
+| Workload | Storage | Before | After |
+| --- | --- | ---: | ---: |
+| 20,000 integers | Cold output | 1,280,007 | 108,895 |
+| 20,000 integers | Worker storage | 1,600,028 | 108,916 |
+| 16,000 booleans | Cold output | 1,024,007 | 88,007 |
+| 16,000 nulls | Cold output | 1,024,007 | 80,007 |
+| 2,000 strings of 8 bytes | Cold output | 128,007 | 22,007 |
+| 2,000 strings of 24 bytes | Outer value vector | 192,000 | 128,000 |
+| 512 uneven strings | Outer value vector | 262,144 | 65,536 |
+| 128 strings of 4,096 bytes | Outer value vector | 262,144 | 16,384 |
+
+In a separate peak RSS check, each fresh process generated a compact array
+of ASCII strings and sampled macOS `getrusage(RUSAGE_SELF).ru_maxrss` after
+one `parse_value` call with the input and result alive. Over 16 alternating
+pairs, medians fell from 75.17 to 43.36 MiB for 500,000 strings of 8 bytes
+and from 25.69 to 16.34 MiB for 100,000 strings of 24 bytes. The uneven
+string case measured 11.00 and 10.98 MiB. The ARM64 benchmark executable
+grew from 280,216 to 299,016 bytes, including one extra 16 KiB text page.
+
+### Validation
+
+All seven CTest targets passed in native Release, x86_64 Release under
+Rosetta, native Release with chfloat and native ASan plus UBSan builds.
+Each Release build matched its baseline on 24,199 differential inputs.
+Another 3,600 native inputs compared error locations and output hashes
+for both DOMs, including partial batches, mixed types, nonzero indentation,
+parallel chunks and appending to an existing string. A separate check of
+integer output lengths matched `std::to_chars` at signed limits, around
+powers of ten and for one million pseudorandom values. The regression
+suite also compares batched output against element-by-element serialization
+for decimal tokens 510 to 513 bytes long, including the 512-byte buffer
+boundary.
+
+## December 12, 2026 parallel spans and escaped strings
+
+The baseline is the array parsing revision below, with header SHA-256
+`9d9f8b855ed7d0d697b1c726760342b8fd3453c4d3a867e49b477ea9550cc932`.
+The measurements use the same driver and flags as the array comparison.
+
+The parallel parser decodes strings inside disjoint spans of the document's
+private input copy. Flat inputs need no worker storage for containers.
+For small nested records the allocator sizes each worker's slice from the
+number of containers and their initial capacities. Errors, including retries
+after slice exhaustion, restore the source bytes once all workers have joined.
+When a large string array has too few elements to parallelize, serial parsing
+uses the count and boundaries already obtained by the span scan.
+After a successful flat parallel parse, the parser releases unused arena
+blocks and keeps the parallel root out of the serial arena cache. The latter
+matters even with just one block left. In a 15-round comparison after
+parsing and dumping the uneven string array on the same thread, caching
+that block reduced seven-digit integer throughput to 0.70× the baseline.
+Preserving the original cache policy restored it to 1.00×.
+
+Cold capacities in bytes on an Apple M4 Max, native ARM64 Release, exclude
+the document input buffer. An existing document cache may retain a larger
+allocation from an earlier parse.
+
+| Workload | Storage | Before | After | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| 512 strings of 4,096 bytes | Parallel | 2,359,296 | 0 | 100% |
+| 512 uneven strings | Parallel | 3,145,728 | 0 | 100% |
+| 2 MiB object array | Parallel | 2,621,440 | 85,504 | 96.7% |
+| 8 MiB object array | Parallel | 9,961,472 | 342,016 | 96.6% |
+| 8 strings of 150,000 bytes | DOM arena | 3,600,075 | 1,024 | 99.97% |
+| 200 strings of 32 Unicode escape groups | View arena | 149,048 | 72,120 | 51.6% |
+
+In the `unicode_escapes` case, both `parse_view` and `parse_owning_view`
+reclaim the unused tail of the latest allocation after decoding. Used
+arena bytes fell from 81,600 to 56,000. The input remains untouched.
+
+For a separate macOS peak RSS check, a fresh process constructed a compact
+array of strings, each containing a JSON newline escape, 4,096 ASCII bytes,
+another newline escape, a tab escape and a UTF-16 surrogate pair. It parsed
+the input once with `parse` and sampled `getrusage(RUSAGE_SELF).ru_maxrss`
+with the input and document alive. Including input generation, the medians
+of 32 runs were 10.23 to 7.95 MiB for 512 strings and 42.50 to 34.22 MiB
+for 2,048 strings. Plain strings already used views, so removing their
+unused worker capacity had little effect on resident memory.
+
+For `mixed_records` with `parse_view`, the same multi-operation executable
+showed a 16 KiB increase in median peak RSS, one macOS page on this host.
+The arena capacity stayed at 463,080 bytes and usage fell from 271,294 to
+270,272 bytes. A separate executable limited to that workload measured
+1.984 MiB median peak RSS for both versions over 48 alternating pairs.
+
+Each of the ARM64, x86_64 under Rosetta and ARM64 with chfloat builds
+matched its baseline on 24,199 differential cases, comparing output hashes
+and error codes, offsets, lines and columns. The native build also matched
+commit `e7a97a2` on the same inputs. All seven CTest targets passed in each
+of those three configurations and in an ARM64 ASan and UBSan build.
+
+Across 35 workloads and 224 throughput measurements per build, the
+geometric mean of the paired ratios was 1.004× on ARM64, 1.020× under
+Rosetta and 0.998× with chfloat. The two-pair measurements are sensitive
+to scheduler noise. A 12-round ARM64 check of all 140 parsing cases in
+sequence measured 1.001× against the geometric mean of two baseline runs.
+No recorded storage capacity increased.
+
+For a cumulative comparison, both the current header and `e7a97a2` were
+compiled with the same driver and `-std=gnu++17 -O3 -DNDEBUG` on ARM64.
+Using the array command below with `--samples 3`, the geometric mean over
+all 224 measurements was 1.080×. The table gives the median paired ratios
+for individual operations and the capacity of the outer `value` array.
+
+| Input | Count | parse | parse_value | Array bytes before | Array bytes after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Integers | 20,000 | 1.06× | 1.75× | 1,548,288 | 1,280,000 |
+| Long integers | 20,000 | 1.33× | 1.56× | 2,097,152 | 1,280,000 |
+| Decimals | 20,000 | 1.20× | 1.90× | 2,097,152 | 1,280,000 |
+| Mixed numbers | 10,000 | 1.04× | 2.01× | 896,000 | 640,000 |
+| Alternating booleans | 16,000 | 2.04× | 2.37× | 1,251,328 | 1,024,000 |
+| Nulls | 16,000 | 2.24× | 2.33× | 1,137,664 | 1,024,000 |
+
+The lower readings warrant some caution. Reused owning-view parsing of
+`bmp_strings` measured 0.933× against `e7a97a2` in the full benchmark.
+A single-operation driver measured 0.998× against that commit and 0.984×
+against the preceding working header over 24 rounds. A minimal program
+parsing the same 200 strings measured 0.994× against each baseline over
+36 rounds, with 19 and 20 slower runs respectively. On Rosetta, lower
+readings for mixed-record `dump(value_reuse)` and escaped scalar `dump(dom)`
+did not repeat in the isolated drivers (1.022× and 1.000× over 24 rounds).
+The measurements cannot rule out small, build-dependent differences.
+
+## December 12, 2026 array parsing and memory
+
+The baseline for this round is the previous working header with SHA-256
+`13515a0b88184c811f59305379e883bb4912b2105b95da831f4877727f368566`.
+Both executables use the same benchmark source. The optional `--arrays` flag
+adds compact boolean and null arrays, uneven strings, and `parse(value)`
+measurements for the primitive arrays. Include `--extended` for mixed numbers
+and long integers.
+
+```sh
+python3 benchmark/compare_baseline.py --baseline ./before --candidate ./after \
+  --extended --short-scalars --arrays --samples 2 --runs 1 --output arrays.json
+```
+
+On an Apple M4 Max, native ARM64 Release, each ratio below is the median
+of two paired throughput ratios with alternating process order. The sample
+counts are small, so use repeated runs when comparing small differences.
+The last two size columns measure the outer `std::vector<value>` capacity
+in bytes, excluding any separate token storage.
+
+| Input | Count | parse_value | Before | After | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Integers | 20,000 | 1.76× | 1,548,288 | 1,280,000 | 17.3% |
+| Long integers | 20,000 | 1.67× | 2,097,152 | 1,280,000 | 39.0% |
+| Decimals | 20,000 | 2.13× | 2,097,152 | 1,280,000 | 39.0% |
+| Mixed numbers | 10,000 | 2.09× | 896,000 | 640,000 | 28.6% |
+| Alternating booleans | 16,000 | 2.04× | 1,251,328 | 1,024,000 | 18.2% |
+| Nulls | 16,000 | 2.08× | 1,137,664 | 1,024,000 | 10.0% |
+
+Large flat arrays of numbers and literals in `parse_value` reserve their
+final capacity after validating their elements and separators. If a different
+type or a syntax error follows the primitive prefix, the general parser
+resumes at that boundary with the usual bounded reserve. A malformed run
+of commas cannot inflate the estimate. Numbers retain lazy conversion
+and raw spelling.
+
+The next table gives cold document storage in bytes for `parse`. The first
+two rows measure committed arena capacity. The others measure total parallel
+backing capacity, which can remain in the thread cache after parsing.
+Neither counter measures resident pages.
+
+| Input | Storage | Before | After | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| 16,000 booleans | Arena | 1,232,014 | 384,000 | 68.8% |
+| 16,000 nulls | Arena | 1,120,014 | 384,000 | 65.7% |
+| 512 uneven strings | Parallel | 9,048,576 | 3,145,728 | 65.2% |
+| 2 MiB object array | Parallel | 2,883,584 | 2,621,440 | 9.1% |
+| 8 MiB object array | Parallel | 10,747,904 | 9,961,472 | 7.3% |
+
+Compact literal arrays need no copied number tokens. Native DOM parsing
+reached 1.91× the baseline for booleans and 2.05× for nulls. Worker estimates
+use the length of the longest contiguous partition for skewed inputs and
+account for the actual container growth policy. The uneven strings case uses
+4,096 bytes per string and 32,768 bytes for every sixteenth string.
+
+For a separate peak RSS check, each newly started process generated one
+500,000-element input, called `parse_value` once, and sampled macOS
+`getrusage(RUSAGE_SELF).ru_maxrss` with the result alive. The median of
+five runs, including input generation, went from 73.1 to 41.3 MiB for integers
+and from 79.8 to 52.0 MiB for decimals.
+
+Across 35 workloads and 224 throughput measurements per build, the geometric
+mean of the paired ratios was 1.066× on ARM64, 1.063× on x86_64 under Rosetta,
+and 1.045× on ARM64 with chfloat. No recorded storage counter increased.
+These means include the new array workloads. Each operation has equal weight.
+
+Measurements below 0.965× were retested in rotating order alongside a second
+baseline build. Further checks used separate processes. In one single-operation
+benchmark, parsing `null` into a reusable view was 1.8% slower. A minimal
+`parse_view_into` program measured 0.998× over 18 paired runs, with 0.993× for
+the repeated baseline. That difference did not reproduce consistently.
+
+The differential check compared successful dump hashes and error codes,
+offsets, lines and columns with the baseline. Each build ran 24,024 cases
+including malformed suffixes, late changes of element type, long numbers,
+UTF-8, trailing input and depth limits. ARM64, x86_64 under Rosetta, and
+ARM64 with chfloat produced matching results for their respective baselines.
+
+## December 12, 2026 legacy numeric arrays
+
+The baseline for this round is the preceding worktree header with SHA-256
+`56fe5edd08bfcfe148698532ba0586404254ea318f8f6a9726dee5aed8a553f3`.
+
+Compact `value` serialization shares the integer formatter used by the
+document writer. It uses a 512-byte stack buffer to group the writes for an
+array's numeric prefix, including prefixes of parallel worker chunks. Raw
+numeric spelling is copied verbatim. The writer resumes the general traversal
+at the first token that exceeds the buffer, needs double formatting, or holds
+a nonnumeric value.
+
+The standard driver ran 32 workloads and 200 throughput measurements in each
+of three Release builds on an Apple M4 Max. It used two alternating process
+pairs per workload. Reported arena, input-buffer and parallel-storage counters
+matched the baseline throughout. Subsequent checks revisit slower operations
+against a control built from the same baseline header.
+
+The focused measurements use median paired process CPU times for serial arrays
+of 16,000 numbers and arrays of 8,000 mixed numbers. Every dump writes into a
+reused string.
+
+| Release build | Integers | Long integers | Floating point | Mixed numbers |
+| --- | ---: | ---: | ---: | ---: |
+| Native ARM64 | 4.234× | 2.022× | 3.567× | 3.145× |
+| x86_64 under Rosetta | 5.224× | 2.793× | 5.613× | 4.639× |
+| ARM64 with chfloat | 3.895× | 2.247× | 3.675× | 3.505× |
+
+With four workers, compact `value` output for 18,000 integers, long integers
+and floating-point numbers reached 2.049×, 1.522× and 1.696× respectively
+in native wall-clock measurements.
+
+All seven CTest targets passed in ARM64 Release, Rosetta x86_64 Release,
+ARM64 Release with chfloat, and ARM64 ASan/UBSan. In the three Release
+configurations, 12,024 deterministic inputs produced the same output digests
+and error coordinates as the baseline. The sample includes all five parser
+entry points and 24 large inputs sent through `parse_large`.
+
+The executable code sections matched byte-for-byte in eight separately linked
+before-and-after pairs for DOM parsing, in-situ parsing, borrowed and owning
+views, and document serialization. These pairs cover native ARM64, Rosetta
+and chfloat. In 12 independent process comparisons of legacy object arrays,
+the median candidate throughput relative to the same-executable control was
+1.003×. Each executable was faster in six comparisons. The parallel string
+array measured 1.082× on the focused repeat, with a 1.001× control.
+
+A separate mixed-width UTF-8 scanner accelerated borrowed views to 2.29×
+for dense input under Rosetta. In the combined experimental build with chfloat,
+the independent guard measured 0.776× for fresh output of a short string
+and 0.895× for reused integer-array output. The corresponding controls
+measured 1.011× and 1.002×. Narrower scanner variants shifted the slowdowns to
+other workloads. The selected revision contains the writer changes.
+
+The object lookup, arena reserve, document move and short-key experiments
+exposed trade-offs in separate-process checks. Word comparisons accelerated
+wide lookups by up to 6.23× and reduced early hits in small objects to about
+0.89×. Stopping an arena reserve scan after its first block helped requests that
+fit there but slowed requests that span multiple blocks. Moving into an empty
+document measured about 0.87× when the move skipped clearing the old arena.
+Accepting whitespace in the short-key fast path also slowed some empty-container
+parses. These candidates were excluded.
+
+With the entry header saved in `build/next/base/chjson`, the native matrix can
+be reproduced with the following commands. Add `-arch x86_64` or the chfloat
+include path to both compiler commands for the other configurations.
+
+```sh
+c++ -std=gnu++17 -O3 -DNDEBUG -Ibuild/next/base benchmark/benchmark_main.cpp -o build/next/base-bench
+c++ -std=gnu++17 -O3 -DNDEBUG -Iinclude benchmark/benchmark_main.cpp -o build/next/ship-bench
+python3 benchmark/compare_baseline.py \
+  --baseline build/next/base-bench --candidate build/next/ship-bench \
+  --extended --short-scalars --runs 1 --samples 2 \
+  --output build/next/ship-full-native.json
+```
+
+## December 12, 2026 decimal arrays and compact output
+
+The baseline is `e7a97a24bf49844f8c24e7dfedf0a31b988bb983`. The decimal
+array scan validates the integer part without accumulating an unused integer
+value. It reuses the general fraction and exponent scanner. When the C
+conversion backend is selected, the fast path can convert text directly from
+the document's backing storage. The large parallel parser reads its terminated
+buffer. The serial parser temporarily terminates each validated token in its
+private copy and restores the following byte before publishing the value.
+
+Compact output batches plain string members of wide root objects in a
+1,024-byte buffer. The wide writer resumes ordinary scalar formatting at the
+first field it cannot batch. A nested member hands control back to the
+iterative traversal at that member's separator. Parallel compact numeric arrays
+use the same buffered number writer as serial output. Error reporting searches
+a long suffix for the preceding newline a word at a time.
+
+Each Release build on the Apple M4 Max measured 32 workloads and 200
+operations. For each workload, the driver ran two alternating process pairs
+with one timed repetition per process. The ratios are medians of the paired
+throughputs. The geometric mean gives every operation equal weight.
+
+| Configuration | Floating-point array DOM parse | Wide object compact dump | Wide object compact dump with reuse | Geometric mean |
+| --- | ---: | ---: | ---: | ---: |
+| Native ARM64 | 1.153× | 3.139× | 3.423× | 1.020× |
+| x86_64 under Rosetta | 1.196× | 3.484× | 3.643× | 1.017× |
+| ARM64 with chfloat | 1.031× | 3.482× | 3.416× | 1.005× |
+
+The wide object contains a nested value at the end of a long run of string
+members. Every arena, input-buffer and parallel-storage metric reported by the
+driver matched the baseline.
+
+In separate ARM64 process-CPU measurements, the wide writer reached **1.353×**
+with 128-byte string members and **1.000×** with 256-byte members. The small
+16-member object measured **0.951×** with 24-byte strings and **0.977×** with
+128-byte strings. The corresponding same-executable controls gave **0.955×**
+and **0.977×**. The earlier wide writer modified the shared shallow-object
+loop and repeatedly slowed the small-object cases. The selected implementation
+keeps that loop and enters the wide writer from the root-object branch.
+
+With four workers and a reused output string, compact dumps of 18,000
+floating-point and long-integer elements reached **2.786×** and **2.146×**
+on ARM64. Selecting the buffered writer inside numeric chunks recovered the
+record and empty-container timings seen when all chunks used the general loop.
+Error reporting at the end of one million bytes of whitespace reached
+**1.971×** with the last newline 300,000 bytes before the error. The
+same-executable error control measured **0.999×**.
+
+All seven CTest targets passed in each of four builds. These were native ARM64
+Release, x86_64 Release under Rosetta, ARM64 Release with chfloat, and ARM64
+ASan/UBSan. Across 24,000 deterministic inputs, all five parser entry points
+matched the baseline on serialized output and error positions. Separately,
+each architecture matched 8,192 array runs on numeric result digests,
+`errno` and exception flags across four rounding modes.
+
+Experiments covered the scheduling queue, batch cutoffs, legacy number
+construction, pretty output, error scans, and several decimal converters.
+Computing decimal values directly with binary64 arithmetic accelerated conversion
+but changed the observable `FE_INEXACT` flag for some inputs. The selected
+scanner keeps the configured conversion backend.
+
+```sh
+mkdir -p build/dec12/base/chjson
+git show e7a97a24:include/chjson/chjson.hpp > build/dec12/base/chjson/chjson.hpp
+cmake -S . -B build/dec12/verify -DCMAKE_BUILD_TYPE=Release \
+  -DCHJSON_BUILD_BENCHMARKS=ON -DCHJSON_BUILD_CONFIG_TESTS=ON \
+  -DCHJSON_BASELINE_INCLUDE="$PWD/build/dec12/base"
+cmake --build build/dec12/verify --parallel
+ctest --test-dir build/dec12/verify --output-on-failure
+python3 benchmark/compare_baseline.py \
+  --baseline build/dec12/verify/chjson_baseline_bench \
+  --candidate build/dec12/verify/chjson_bench \
+  --extended --short-scalars --runs 1 --samples 2 \
+  --output build/dec12/verify/throughput.json
+```
+
 ## December 2, 2026 arena statistics and document reset
 
 The public header in this round has SHA-256 `a8adf8962c7a4a57375dfcbde87807232dbeb12a43005d5724d277663f03d962`. Its baseline is `62ce79723d73796ba49d6b0cf783e1982e996bc4dfd3e0d4a4e0470905cbd741`, the default retained after the short-string follow-up. A document memory snapshot now accumulates committed and used bytes together while walking the arena blocks once. The two counters follow the field order in each block header. The allocator needs no extra counters or per-allocation updates. A document reset releases worker resources and destroys the arena directly, skipping the pass that marks blocks reusable during a clear.
