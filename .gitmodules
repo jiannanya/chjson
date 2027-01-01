@@ -1,0 +1,3 @@
+[submodule "another/chfloat"]
+	path = another/chfloat
+	url = https://github.com/jiannanya/chfloat.git
